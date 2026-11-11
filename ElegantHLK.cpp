@@ -50,6 +50,9 @@
 #ifndef IO_REPARSE_TAG_SYMLINK
 #define IO_REPARSE_TAG_SYMLINK (0xA000000CL)
 #endif
+#ifndef WM_DPICHANGED
+#define WM_DPICHANGED 0x02E0
+#endif
 
 #pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "user32.lib")
@@ -134,6 +137,10 @@ int g_FontPt = 11;             // v1.5: UI 字号（磅），注册表可存
 int g_SplitX = 0;              // v1.5: 左右列表分栏线客户区 x（0=未初始化）
 int g_SplitPermille = 500;     // v1.5: 分栏比例（千分比，按可用宽度）
 BOOL g_bDragSplit = FALSE;     // v1.5: 正在拖拽分栏
+int g_WinX = CW_USEDEFAULT, g_WinY = CW_USEDEFAULT;
+int g_WinW = 0, g_WinH = 0;
+int g_WinShow = SW_SHOWNORMAL;
+BOOL g_bHavePlacement = FALSE;
 HWND g_hBtnSettings;          // 设置按钮（语言/主题/字号统一入口）
 wchar_t g_szScanFile[2048] = L"";
 volatile int g_nScanCounter = 0;
@@ -144,6 +151,25 @@ size_t g_StatDupFileCount = 0; // 重复文件总数
 DWORD  g_StatElapsedMs = 0;    // 分析耗时(毫秒)
 std::map<std::wstring, int> g_GroupParity; // SHA256 -> 0/1 交替底色
 CRITICAL_SECTION g_csParity;               // 保护 g_GroupParity 跨线程访问
+HANDLE g_hWorkerThread = NULL;              // 当前工作线程句柄（用于关闭时等待）
+BOOL g_bCreateCancelled = FALSE;            // 创建任务是否被用户取消
+HWND g_hCtxList = NULL;                     // 右键菜单目标列表
+int g_iCtxItem = -1;                        // 右键菜单目标行
+BOOL g_bClosing = FALSE;                    // 正在关闭窗口
+HWND g_hHotButton = NULL;                   // 鼠标悬停的自绘按钮
+struct FileStamp { LONGLONG size; FILETIME mtime; };
+std::map<std::wstring, FileStamp> g_AnalysisStamps; // 分析时的文件状态快照
+struct RowData {
+    std::wstring col[5];
+    DWORD attr;
+    LONGLONG size;
+    int parity;
+};
+struct SortContext { HWND hList; int col; BOOL asc; };
+std::vector<RowData*> g_LeftRows;
+std::vector<RowData*> g_RightRows;
+BOOL g_bReIncValid = FALSE, g_bReExcValid = FALSE;
+std::wregex g_reInc, g_reExc;               // 预编译正则（每轮扫描一次）
 
 // 静态文本和输入框 HWND
 HWND g_hTxtDisk, g_hTxtAddr, g_hTxtFilter;
@@ -200,7 +226,8 @@ enum StrId {
     S_MSG_NEED_ANALYZE, S_MSG_RISKY, S_T_RISKY, S_MSG_CONFIRM_ALL, S_T_CONFIRM_ALL, S_MSG_CONFIRM_SEL, S_T_CONFIRM_SEL,
     S_MSG_EMPTY_R_ANALYZE, S_MSG_NO_UNLINK, S_MSG_UNLINK_ASK, S_T_UNLINK, S_MSG_UNLINK_DONE,
     S_MSG_ABOUT, S_MSG_DIR_HLINK, S_MSG_USE_MAIN_BTN, S_MSG_DEL_ONE, S_T_DEL_RECYCLE,
-    S_MSG_ANALYZE_CANCELLED, S_MSG_ANALYZE_DONE, S_T_ANALYZE_DONE, S_MSG_CREATE_DONE, S_T_OP_DONE,
+    S_MSG_ANALYZE_CANCELLED, S_MSG_CREATE_CANCELLED, S_MSG_CLOSE_ASK, S_T_CLOSE, S_MSG_THREAD_FAIL,
+    S_MSG_ANALYZE_DONE, S_T_ANALYZE_DONE, S_MSG_CREATE_DONE, S_T_OP_DONE,
     S_MSG_EMPTY_EXPORT, S_EXPORT_DEFAULT_NAME, S_EXPORT_FILTER, S_MSG_WRITE_FAIL,
     S_CSV_HEADER, S_YES, S_NO, S_MSG_EXPORT_DONE, S_T_EXPORT_DONE,
     S_CTX_NAME, S_CTX_PATH, S_CTX_SHA, S_CTX_EXPLORE, S_CTX_CREATEHL, S_CTX_DELETE,
@@ -212,13 +239,13 @@ enum StrId {
     S_BTN_FONT, S_FONT_S, S_FONT_M, S_FONT_L, S_FONT_XL, S_CTX_OPEN_GROUP, // v1.5
 S_BTN_SETTINGS, // 设置
     // v1.7：硬链接映射表
-    S_BTN_SYNC_MAP, S_MAP_FILTER, S_MAP_DEFAULT_NAME, S_MSG_SYNC_EMPTY, S_MSG_SYNC_NONE,
+    S_BTN_SYNC_MAP, S_MAP_FILTER, S_MAP_DEFAULT_NAME, S_MSG_SYNC_EMPTY, S_MSG_SYNC_NONE, S_MSG_SYNC_ASK,
     S_MSG_SYNC_DONE, S_T_SYNC, S_MSG_MAP_SAVED, S_T_MAP, S_MSG_MAP_FAIL,
     S__COUNT
 };
 
 static const wchar_t* const STR_TBL[S__COUNT][2] = {
-    { L"优雅硬链接 V1.7", L"ElegantHLK V1.7" },                                       // S_TITLE
+    { L"优雅硬链接 V1.8", L"ElegantHLK V1.8" },                                       // S_TITLE
     { L"磁盘:", L"Disk:" },                                                           // S_DISK
     { L"地址:", L"Path:" },                                                           // S_ADDR
     { L"类型:", L"Type:" },                                                           // S_TYPE
@@ -295,6 +322,11 @@ static const wchar_t* const STR_TBL[S__COUNT][2] = {
     { L"确定将此项送入回收站？\n\n%s", L"Send this item to the Recycle Bin?\n\n%s" }, // S_MSG_DEL_ONE
     { L"删除到回收站", L"Delete to Recycle Bin" },                                    // S_T_DEL_RECYCLE
     { L"分析已被用户终止！", L"Analysis cancelled by user!" },                        // S_MSG_ANALYZE_CANCELLED
+    { L"创建已被用户终止，本次不写入映射表。", L"Creation cancelled by user. No map file was written." }, // S_MSG_CREATE_CANCELLED
+    { L"任务仍在进行中。确定要退出吗？\n未完成的文件操作可能留下 .hlbak 临时文件。",
+      L"A task is still running. Exit anyway?\nUnfinished file operations may leave .hlbak files." }, // S_MSG_CLOSE_ASK
+    { L"退出确认", L"Exit Confirmation" },                                            // S_T_CLOSE
+    { L"无法启动后台任务，请稍后重试。", L"Cannot start the background task. Try again." }, // S_MSG_THREAD_FAIL
     { L"分析成功！\n\n重复文件组数：%zu 组\n重复文件总数：%zu 个\n可创建的硬链接数：%zu 个\n预计可释放空间：%s\n本次分析耗时：%.2f 秒",
       L"Analysis complete!\n\nDuplicate groups: %zu\nDuplicate files: %zu\nHardlinks to create: %zu\nEstimated space to free: %s\nTime elapsed: %.2f s" }, // S_MSG_ANALYZE_DONE
     { L"查重分析完成", L"Analysis Complete" },                                        // S_T_ANALYZE_DONE
@@ -352,6 +384,8 @@ static const wchar_t* const STR_TBL[S__COUNT][2] = {
     { L"ElegantHLK-map.hlkm", L"ElegantHLK-map.hlkm" },              // S_MAP_DEFAULT_NAME
     { L"映射表为空或格式不正确。", L"The map is empty or malformed." }, // S_MSG_SYNC_EMPTY
     { L"映射表里的文件都不存在，没有可同步的内容。", L"None of the files in the map exist; nothing to sync." }, // S_MSG_SYNC_NONE
+    { L"将按映射表同步 %zu 组文件：每组以修改时间最新的文件为源，其余文件会先备份再替换（跨卷时改为复制）。\n\n此操作会覆盖其他版本的内容，继续？",
+      L"Sync %zu groups from the map? The newest file in each group becomes the source; all other files are backed up and replaced (copied when across volumes).\n\nOther versions will be overwritten. Continue?" }, // S_MSG_SYNC_ASK
     { L"映射同步完成。\n\n已重建硬链接：%zu\n跨卷复制：%zu\n已是同一文件跳过：%zu\n失败：%zu", L"Map sync complete.\n\nRelinked: %zu\nCopied across volumes: %zu\nAlready identical: %zu\nFailed: %zu" }, // S_MSG_SYNC_DONE
     { L"同步完成", L"Sync Complete" },                                // S_T_SYNC
     { L"\n\n映射表已保存：\n%s", L"\n\nThe map was saved to:\n%s" },   // S_MSG_MAP_SAVED
@@ -375,7 +409,7 @@ void ShowFileContextMenu(HWND hwnd, POINT pt, BOOL isHardlinkList);
 unsigned __stdcall ScanDirectoryThread(void* pArguments);
 unsigned __stdcall AnalyzeDirectoryThread(void* pArguments);
 unsigned __stdcall CreateHardlinksThread(void* pArguments);
-void AddListItem(HWND hList, const wchar_t* col0, const wchar_t* col1, const wchar_t* col2, const wchar_t* col3, const wchar_t* col4, DWORD dwAttributes, const wchar_t* overridePath = NULL);
+void AddListItem(HWND hList, const wchar_t* col0, const wchar_t* col1, const wchar_t* col2, const wchar_t* col3, const wchar_t* col4, DWORD dwAttributes, const wchar_t* overridePath = NULL, LONGLONG sortSize = -1, int parity = -1);
 void CopyToClipboard(HWND hwnd, const wchar_t* text);
 void ExportHardlinkList(HWND hwnd);
 BOOL WriteHardlinkMap(const std::vector<std::vector<std::wstring>>& groups, const wchar_t* path);
@@ -384,6 +418,7 @@ int CALLBACK CompareFuncEx(LPARAM lParam1, LPARAM lParam2, LPARAM lParamSort);
 BOOL BreakHardlink(const wchar_t* filepath);
 void GetSafeFullPath(const wchar_t* dir, const wchar_t* file, wchar_t* outPath, size_t maxLen);
 BOOL CalculateFileSHA256(const wchar_t* filename, std::wstring& outHash);
+static ULONGLONG NowTick64();
 void FormatSize(LONGLONG bytes, wchar_t* buf, size_t maxLen);
 LONGLONG ParseSize(const wchar_t* str);
 void UpdateAdvancedFilters();
@@ -403,8 +438,10 @@ DWORD RegGetDword(const wchar_t* name, DWORD defVal);
 void RegSetDword(const wchar_t* name, DWORD val);
 void DrawThemedButton(LPDRAWITEMSTRUCT dis);
 void DrawThemedMenuItem(LPDRAWITEMSTRUCT dis);
+void DrawThemedComboItem(LPDRAWITEMSTRUCT dis);
 void ApplyFontToUI(); // v1.5
 void OpenGroupLocations(HWND hwnd, int iItem); // v1.5
+void SaveWindowPlacement(HWND hwnd);
 // v1.3: ACL 权限兜底（issue：即便提权，仍有属主/DACL 拒绝访问的文件）
 typedef struct {
     wchar_t path[2048];
@@ -414,6 +451,7 @@ typedef struct {
     PACL dacl, sacl;
 } AclRestore;
 static void AclRestoreAccess(AclRestore* st);
+static void AclFreeRestore(AclRestore* st);
 static BOOL AclGrantAccess(const wchar_t* path, BOOL isDir, AclRestore* st);
 static HANDLE OpenFileExAcl(const wchar_t* path, DWORD access, DWORD share, DWORD flags, AclRestore* st);
 static BOOL CreateSymbolicLinkSmart(const wchar_t* linkPath, const wchar_t* targetPath);
@@ -423,8 +461,21 @@ int DPIScale(int value) { return MulDiv(value, g_DPI, 96); }
 void EnableDPIAwareness() {
     HMODULE hUser32 = GetModuleHandle(L"user32.dll");
     if (hUser32) {
+        typedef BOOL(WINAPI* SETCTX_T)(HANDLE);
+        SETCTX_T pSetCtx = (SETCTX_T)GetProcAddress(hUser32, "SetProcessDpiAwarenessContext");
+        if (pSetCtx && pSetCtx((HANDLE)-4)) return;
+    }
+    HMODULE hShcore = LoadLibraryW(L"shcore.dll");
+    if (hShcore) {
+        typedef HRESULT(WINAPI* SETAW_T)(int);
+        SETAW_T pSetAw = (SETAW_T)GetProcAddress(hShcore, "SetProcessDpiAwareness");
+        if (pSetAw && SUCCEEDED(pSetAw(2))) { FreeLibrary(hShcore); return; }
+        FreeLibrary(hShcore);
+    }
+    HMODULE hUser32b = GetModuleHandle(L"user32.dll");
+    if (hUser32b) {
         typedef BOOL(WINAPI* SETPROCESSDPIAWARE_T)(void);
-        SETPROCESSDPIAWARE_T pSetDPIAware = (SETPROCESSDPIAWARE_T)GetProcAddress(hUser32, "SetProcessDPIAware");
+        SETPROCESSDPIAWARE_T pSetDPIAware = (SETPROCESSDPIAWARE_T)GetProcAddress(hUser32b, "SetProcessDPIAware");
         if (pSetDPIAware) pSetDPIAware();
     }
 }
@@ -450,10 +501,27 @@ void GetListViewSubItemText(HWND hList, int iItem, int iSubItem, wchar_t* buf, i
     SendMessage(hList, LVM_GETITEMTEXT, iItem, (LPARAM)&lvi);
 }
 
-LPARAM GetListViewParam(HWND hList, int iItem) {
+static RowData* GetRowData(HWND hList, int iItem) {
+    if (!hList || iItem < 0) return NULL;
     LVITEM lvi = { 0 }; lvi.iItem = iItem; lvi.mask = LVIF_PARAM;
     SendMessage(hList, LVM_GETITEM, 0, (LPARAM)&lvi);
-    return lvi.lParam;
+    return (RowData*)lvi.lParam;
+}
+
+LPARAM GetListViewParam(HWND hList, int iItem) {
+    RowData* rd = GetRowData(hList, iItem);
+    return rd ? (LPARAM)rd->attr : 0;
+}
+
+static void ClearListRows(HWND hList) {
+    if (!hList) return;
+    std::vector<RowData*>* rows = (hList == g_hFileList) ? &g_LeftRows :
+                                  (hList == g_hHardlinkList) ? &g_RightRows : NULL;
+    if (rows) {
+        for (size_t i = 0; i < rows->size(); i++) delete (*rows)[i];
+        rows->clear();
+    }
+    SendMessage(hList, LVM_DELETEALLITEMS, 0, 0);
 }
 
 void GetSafeFullPath(const wchar_t* dir, const wchar_t* file, wchar_t* outPath, size_t maxLen) {
@@ -519,59 +587,75 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
     wc.lpszClassName = L"ElegantHardlinkClass";
     RegisterClassEx(&wc);
 
-    g_hMainWnd = CreateWindowEx(0, L"ElegantHardlinkClass", TR(S_TITLE),
-        WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT, DPIScale(1000), DPIScale(680), NULL, NULL, hInstance, NULL);
+    if (g_bHavePlacement && (g_WinW < DPIScale(850) || g_WinH < DPIScale(550)))
+        g_bHavePlacement = FALSE;
+    int wx = g_bHavePlacement ? g_WinX : CW_USEDEFAULT;
+    int wy = g_bHavePlacement ? g_WinY : CW_USEDEFAULT;
+    int ww = g_bHavePlacement ? g_WinW : DPIScale(850);
+    int wh = g_bHavePlacement ? g_WinH : DPIScale(550);
+    g_hMainWnd = CreateWindowEx(WS_EX_CONTROLPARENT, L"ElegantHardlinkClass", TR(S_TITLE),
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        wx, wy, ww, wh, NULL, NULL, hInstance, NULL);
 
     if (!g_hMainWnd) return 0;
     DragAcceptFiles(g_hMainWnd, TRUE);
-    ShowWindow(g_hMainWnd, nCmdShow); UpdateWindow(g_hMainWnd);
+    ShowWindow(g_hMainWnd, g_bHavePlacement ? g_WinShow : nCmdShow);
+    UpdateWindow(g_hMainWnd);
 
     MSG msg;
-    while (GetMessage(&msg, NULL, 0, 0)) { TranslateMessage(&msg); DispatchMessage(&msg); }
+    while (GetMessage(&msg, NULL, 0, 0)) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB && g_hMainWnd) {
+            HWND hFocus = GetFocus();
+            wchar_t cls[32] = { 0 };
+            GetClassNameW(hFocus, cls, _countof(cls));
+            BOOL comboOpen = (lstrcmpiW(cls, L"ComboBox") == 0) &&
+                             SendMessage(hFocus, CB_GETDROPPEDSTATE, 0, 0);
+            if (!comboOpen) {
+                HWND next = GetNextDlgTabItem(g_hMainWnd, hFocus, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+                if (next) SetFocus(next);
+                continue;
+            }
+        }
+        if (g_hMainWnd && IsDialogMessageW(g_hMainWnd, &msg)) continue;
+        TranslateMessage(&msg); DispatchMessage(&msg);
+    }
     Gdiplus::GdiplusShutdown(g_gdiplusToken);
     return (int)msg.wParam;
 }
 
 int CALLBACK CompareFuncEx(LPARAM lParam1, LPARAM lParam2, LPARAM lParamSort) {
-    HWND hList = g_CurrentSortList;
+    SortContext* ctx = (SortContext*)lParamSort;
+    HWND hList = ctx ? ctx->hList : g_CurrentSortList;
     if (!hList) return 0;
 
-    wchar_t txt1[2048] = { 0 }, txt2[2048] = { 0 };
-    GetListViewSubItemText(hList, lParam1, g_CurrentSortColumn, txt1, 2048);
-    GetListViewSubItemText(hList, lParam2, g_CurrentSortColumn, txt2, 2048);
+    RowData* a = (RowData*)lParam1;
+    RowData* b = (RowData*)lParam2;
+    if (!a || !b) return 0;
 
-    LPARAM param1 = GetListViewParam(hList, lParam1);
-    LPARAM param2 = GetListViewParam(hList, lParam2);
+    int col = ctx ? ctx->col : g_CurrentSortColumn;
+    if (col < 0 || col > 4) col = 0;
 
-    BOOL isDir1 = (param1 & FILE_ATTRIBUTE_DIRECTORY) != 0;
-    BOOL isDir2 = (param2 & FILE_ATTRIBUTE_DIRECTORY) != 0;
-
-    // 无论按哪一列排序，文件夹优先逻辑
-    wchar_t name1[2048] = { 0 }, name2[2048] = { 0 };
-    GetListViewSubItemText(hList, lParam1, 0, name1, 2048);
-    GetListViewSubItemText(hList, lParam2, 0, name2, 2048);
-
-    if (wcscmp(name1, L"..") == 0) return -1;
-    if (wcscmp(name2, L"..") == 0) return 1;
+    if (a->col[0] == L"..") return -1;
+    if (b->col[0] == L"..") return 1;
+    BOOL isDir1 = (a->attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    BOOL isDir2 = (b->attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
     if (isDir1 && !isDir2) return -1;
     if (!isDir1 && isDir2) return 1;
 
     int res = 0;
-    bool isSizeCol = (hList == g_hFileList && g_CurrentSortColumn == 1) ||
-        (hList == g_hHardlinkList && g_CurrentSortColumn == 2);
+    bool isSizeCol = (hList == g_hFileList && col == 1) ||
+        (hList == g_hHardlinkList && col == 2);
 
     if (isSizeCol) {
-        LONGLONG s1 = ParseSize(txt1);
-        LONGLONG s2 = ParseSize(txt2);
-        if (s1 < s2) res = -1;
-        else if (s1 > s2) res = 1;
+        if (a->size < b->size) res = -1;
+        else if (a->size > b->size) res = 1;
     }
     else {
-        res = _wcsicmp(txt1, txt2);
+        res = _wcsicmp(a->col[col].c_str(), b->col[col].c_str());
     }
 
-    return g_CurrentSortAsc ? res : -res;
+    BOOL asc = ctx ? ctx->asc : g_CurrentSortAsc;
+    return asc ? res : -res;
 }
 
 void UpdateAdvancedFilters() {
@@ -584,6 +668,23 @@ void UpdateAdvancedFilters() {
 
     g_MinSize = _wtoll(szMin) * 1024 * 1024;
     g_MaxSize = _wtoll(szMax) * 1024 * 1024;
+
+    g_bReIncValid = FALSE;
+    g_bReExcValid = FALSE;
+    try {
+        if (wcslen(g_ExcludeRegex) > 0) {
+            g_reExc.assign(g_ExcludeRegex, std::regex_constants::icase);
+            g_bReExcValid = TRUE;
+        }
+    }
+    catch (const std::regex_error&) {}
+    try {
+        if (wcslen(g_IncludeRegex) > 0) {
+            g_reInc.assign(g_IncludeRegex, std::regex_constants::icase);
+            g_bReIncValid = TRUE;
+        }
+    }
+    catch (const std::regex_error&) {}
 }
 
 bool IsAdvancedFiltered(const wchar_t* filename, LONGLONG fileSize) {
@@ -591,18 +692,207 @@ bool IsAdvancedFiltered(const wchar_t* filename, LONGLONG fileSize) {
     if (g_MaxSize > 0 && fileSize > g_MaxSize) return true;
 
     std::wstring fname(filename);
-    try {
-        if (wcslen(g_ExcludeRegex) > 0) {
-            std::wregex reExc(g_ExcludeRegex, std::regex_constants::icase);
-            if (std::regex_search(fname, reExc)) return true;
+    if (g_bReExcValid && std::regex_search(fname, g_reExc)) return true;
+    if (g_bReIncValid && !std::regex_search(fname, g_reInc)) return true;
+    return false;
+}
+
+struct LayoutItem { HWND h; int x, y, w, hgt; };
+
+void LayoutControls(int cx, int cy) {
+    if (!g_hMainWnd || cx <= 0 || cy <= 0) return;
+
+    int minSplit = DPIScale(212);
+    int maxSplit = cx - DPIScale(326);
+    if (maxSplit < minSplit) maxSplit = minSplit;
+    if (g_SplitX <= 0 || !g_bDragSplit)
+        g_SplitX = DPIScale(10) + ((cx - DPIScale(30)) * g_SplitPermille) / 1000;
+    if (g_SplitX < minSplit) g_SplitX = minSplit;
+    if (g_SplitX > maxSplit) g_SplitX = maxSplit;
+
+    int rightX = g_SplitX + DPIScale(6);
+    int listW = g_SplitX - DPIScale(16);
+    if (listW < DPIScale(120)) listW = DPIScale(120);
+    int rightW = cx - rightX - DPIScale(10);
+    if (rightW < DPIScale(120)) rightW = DPIScale(120);
+    int listY = DPIScale(140);
+    int listHeight = cy - listY - DPIScale(100);
+    if (listHeight < DPIScale(100)) listHeight = DPIScale(100);
+
+    int addrW = cx - DPIScale(640);
+    if (addrW < DPIScale(120)) addrW = DPIScale(120);
+    int sizeX = cx - DPIScale(350);
+    if (sizeX < DPIScale(510)) sizeX = DPIScale(510);
+
+    LayoutItem it[40]; int n = 0;
+    auto add = [&](HWND h, int x, int y, int w, int hgt) {
+        if (!h || n >= (int)(sizeof(it) / sizeof(it[0]))) return;
+        it[n].h = h; it[n].x = x; it[n].y = y; it[n].w = w; it[n].hgt = hgt; n++;
+    };
+
+    add(g_hEditAddress, DPIScale(260), DPIScale(12), addrW, DPIScale(24));
+    add(g_hTxtFilter, cx - DPIScale(370), DPIScale(15), DPIScale(40), DPIScale(20));
+    add(g_hComboFilter, cx - DPIScale(330), DPIScale(12), DPIScale(300), DPIScale(400));
+
+    add(g_hGroupFilter, DPIScale(10), DPIScale(42), cx - DPIScale(20), DPIScale(60));
+    add(g_hTxtInc, DPIScale(20), DPIScale(65), DPIScale(80), DPIScale(20));
+    add(g_hEditInc, DPIScale(100), DPIScale(62), DPIScale(150), DPIScale(24));
+    add(g_hTxtExc, DPIScale(270), DPIScale(65), DPIScale(80), DPIScale(20));
+    add(g_hEditExc, DPIScale(350), DPIScale(62), DPIScale(150), DPIScale(24));
+    add(g_hTxtSize, sizeX, DPIScale(65), DPIScale(60), DPIScale(20));
+    add(g_hEditSizeMin, sizeX + DPIScale(60), DPIScale(62), DPIScale(60), DPIScale(24));
+    add(g_hTxtSizeTo, sizeX + DPIScale(130), DPIScale(65), DPIScale(20), DPIScale(20));
+    add(g_hEditSizeMax, sizeX + DPIScale(160), DPIScale(62), DPIScale(60), DPIScale(24));
+
+    add(g_hBtnSelAllL, DPIScale(10), DPIScale(110), DPIScale(60), DPIScale(25));
+    add(g_hBtnInvSelL, DPIScale(80), DPIScale(110), DPIScale(60), DPIScale(25));
+    add(g_hBtnSelAllR, rightX, DPIScale(110), DPIScale(60), DPIScale(25));
+    add(g_hBtnInvSelR, rightX + DPIScale(70), DPIScale(110), DPIScale(60), DPIScale(25));
+    add(g_hBtnExportR, rightX + DPIScale(140), DPIScale(110), DPIScale(90), DPIScale(25));
+
+    add(g_hFileList, DPIScale(10), listY, listW, listHeight);
+    add(g_hHardlinkList, rightX, listY, rightW, listHeight);
+
+    int btnY = cy - DPIScale(85);
+    int bx = DPIScale(10);
+    int bw[6] = { 110, 120, 130, 120, 130, 130 };
+    HWND bottom[6] = { g_hBtnRefresh, g_hBtnAnalyze, g_hBtnCreate, g_hBtnRestore, g_hBtnDelDup, g_hBtnSyncMap };
+    for (int i = 0; i < 6; i++) {
+        add(bottom[i], bx, btnY, DPIScale(bw[i]), DPIScale(35));
+        bx += DPIScale(bw[i] + 8);
+    }
+
+    int btnY2 = cy - DPIScale(40);
+    int progW = DPIScale(180);
+    int progX = cx - DPIScale(410);
+    int scanX = DPIScale(150);
+    int scanW = progX - scanX - DPIScale(10);
+    if (scanW < DPIScale(80)) scanW = DPIScale(80);
+    add(g_hChkSlink, DPIScale(10), btnY2 - DPIScale(3), DPIScale(130), DPIScale(28));
+    add(g_hTxtScanInfo, scanX, btnY2 + DPIScale(2), scanW, DPIScale(18));
+    add(g_hProgressBar, progX, btnY2 + DPIScale(2), progW, DPIScale(16));
+    add(g_hTxtTotalSaved, scanX, btnY2 + DPIScale(20), progX + progW - scanX, DPIScale(18));
+    add(g_hBtnSettings, cx - DPIScale(220), btnY2, DPIScale(100), DPIScale(35));
+    add(g_hBtnAbout, cx - DPIScale(110), btnY2, DPIScale(100), DPIScale(35));
+
+    HDWP hwp = BeginDeferWindowPos(n);
+    BOOL deferred = (hwp != NULL);
+    if (deferred) {
+        for (int i = 0; i < n; i++) {
+            hwp = DeferWindowPos(hwp, it[i].h, NULL, it[i].x, it[i].y, it[i].w, it[i].hgt,
+                                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+            if (!hwp) { deferred = FALSE; break; }
         }
-        if (wcslen(g_IncludeRegex) > 0) {
-            std::wregex reInc(g_IncludeRegex, std::regex_constants::icase);
-            if (!std::regex_search(fname, reInc)) return true;
+        if (deferred) EndDeferWindowPos(hwp);
+    }
+    if (!deferred) {
+        for (int i = 0; i < n; i++)
+            SetWindowPos(it[i].h, NULL, it[i].x, it[i].y, it[i].w, it[i].hgt,
+                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+    }
+}
+
+static void SetListColumnWidths() {
+    static const int lw[4] = { 170, 80, 100, 60 };
+    static const int rw[5] = { 170, 80, 90, 140, 50 };
+    for (int i = 0; i < 4; i++)
+        SendMessage(g_hFileList, LVM_SETCOLUMNWIDTH, i, DPIScale(lw[i]));
+    for (int i = 0; i < 5; i++)
+        SendMessage(g_hHardlinkList, LVM_SETCOLUMNWIDTH, i, DPIScale(rw[i]));
+}
+
+static BOOL StartWorker(unsigned (__stdcall* fn)(void*)) {
+    if (g_hWorkerThread) { CloseHandle(g_hWorkerThread); g_hWorkerThread = NULL; }
+    HANDLE h = (HANDLE)_beginthreadex(NULL, 0, fn, NULL, 0, NULL);
+    if (!h) return FALSE;
+    g_hWorkerThread = h;
+    return TRUE;
+}
+
+static void DrawListHeader(HWND hHdr, HDC hdc) {
+    RECT crc = { 0, 0, 0, 0 };
+    GetClientRect(hHdr, &crc);
+    HBRUSH hbr = CreateSolidBrush(g_bDark ? RGB(45, 45, 45) : RGB(245, 245, 245));
+    FillRect(hdc, &crc, hbr);
+    DeleteObject(hbr);
+    HPEN hpen = CreatePen(PS_SOLID, 1, g_bDark ? RGB(70, 70, 70) : RGB(208, 208, 208));
+    HPEN oldPen = (HPEN)SelectObject(hdc, hpen);
+    int cols = (int)SendMessage(hHdr, HDM_GETITEMCOUNT, 0, 0);
+    HFONT oldF = (HFONT)SelectObject(hdc, GetAppFont());
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, g_bDark ? RGB(235, 235, 235) : RGB(0, 0, 0));
+    for (int c = 0; c < cols; c++) {
+        RECT irc = { 0, 0, 0, 0 };
+        if (!SendMessage(hHdr, HDM_GETITEMRECT, c, (LPARAM)&irc)) continue;
+        MoveToEx(hdc, irc.right - 1, irc.top, NULL); LineTo(hdc, irc.right - 1, irc.bottom);
+        MoveToEx(hdc, irc.left, irc.bottom - 1, NULL); LineTo(hdc, irc.right, irc.bottom - 1);
+        wchar_t htxt[256] = { 0 };
+        HDITEM hdi = { 0 }; hdi.mask = HDI_TEXT; hdi.pszText = htxt; hdi.cchTextMax = _countof(htxt);
+        SendMessage(hHdr, HDM_GETITEM, (WPARAM)c, (LPARAM)&hdi);
+        RECT trc = irc;
+        trc.left += DPIScale(6);
+        trc.right -= DPIScale(2);
+        DrawText(hdc, htxt, -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    }
+    MoveToEx(hdc, crc.left, crc.bottom - 1, NULL); LineTo(hdc, crc.right, crc.bottom - 1);
+    SelectObject(hdc, oldF);
+    SelectObject(hdc, oldPen);
+    DeleteObject(hpen);
+}
+
+static LRESULT CALLBACK HeaderSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam,
+                                           UINT_PTR uIdSubclass, DWORD_PTR dwRefData) {
+    (void)uIdSubclass; (void)dwRefData;
+    if (uMsg == WM_ERASEBKGND) return 1;
+    if (uMsg == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hWnd, &ps);
+        DrawListHeader(hWnd, hdc);
+        EndPaint(hWnd, &ps);
+        return 0;
+    }
+    return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+}
+
+static LRESULT CALLBACK ButtonSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam,
+                                            UINT_PTR uIdSubclass, DWORD_PTR dwRefData) {
+    (void)uIdSubclass; (void)dwRefData;
+    if (uMsg == WM_MOUSEMOVE) {
+        TRACKMOUSEEVENT tme = { sizeof(TRACKMOUSEEVENT), TME_LEAVE, hWnd, 0 };
+        TrackMouseEvent(&tme);
+        if (g_hHotButton != hWnd) {
+            g_hHotButton = hWnd;
+            InvalidateRect(hWnd, NULL, FALSE);
         }
     }
-    catch (const std::regex_error&) {}
-    return false;
+    else if (uMsg == WM_MOUSELEAVE) {
+        if (g_hHotButton == hWnd) {
+            g_hHotButton = NULL;
+            InvalidateRect(hWnd, NULL, FALSE);
+        }
+    }
+    return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+}
+
+static DWORD PumpWaitForWorker(DWORD timeoutMs) {
+    DWORD start = GetTickCount();
+    while (g_hWorkerThread) {
+        DWORD elapsed = GetTickCount() - start;
+        if (elapsed >= timeoutMs) return WAIT_TIMEOUT;
+        DWORD remain = timeoutMs - elapsed;
+        DWORD chunk = remain < 50 ? remain : 50;
+        DWORD wr = MsgWaitForMultipleObjects(1, &g_hWorkerThread, FALSE, chunk, QS_ALLINPUT);
+        if (wr == WAIT_OBJECT_0) return WAIT_OBJECT_0;
+        MSG msg;
+        while (PeekMessage(&msg, NULL, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) { PostQuitMessage((int)msg.wParam); return WAIT_OBJECT_0; }
+            if (!g_hMainWnd || !IsDialogMessageW(g_hMainWnd, &msg)) {
+                TranslateMessage(&msg);
+                DispatchMessage(&msg);
+            }
+        }
+    }
+    return WAIT_OBJECT_0;
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
@@ -611,6 +901,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
 
     case WM_MEASUREITEM: { // v1.2 深色模式自绘菜单：测量
         LPMEASUREITEMSTRUCT mis = (LPMEASUREITEMSTRUCT)lParam;
+        if (mis->CtlType == ODT_COMBOBOX) {
+            HDC mdc = GetDC(hwnd);
+            HFONT moldF = (HFONT)SelectObject(mdc, GetAppFont());
+            TEXTMETRIC tm = { 0 }; GetTextMetrics(mdc, &tm);
+            SelectObject(mdc, moldF); ReleaseDC(hwnd, mdc);
+            mis->itemHeight = tm.tmHeight + DPIScale(8);
+            return TRUE;
+        }
         if (mis->CtlType != ODT_MENU) return DefWindowProc(hwnd, uMsg, wParam, lParam);
         if (!mis->itemData) { mis->itemWidth = DPIScale(180); mis->itemHeight = DPIScale(7); return TRUE; }
         const wchar_t* mt = (const wchar_t*)mis->itemData;
@@ -627,27 +925,27 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
         LPDRAWITEMSTRUCT dis = (LPDRAWITEMSTRUCT)lParam;
         if (dis->CtlType == ODT_BUTTON) { DrawThemedButton(dis); return TRUE; }
         if (dis->CtlType == ODT_MENU) { DrawThemedMenuItem(dis); return TRUE; }
+        if (dis->CtlType == ODT_COMBOBOX) { DrawThemedComboItem(dis); return TRUE; }
         return DefWindowProc(hwnd, uMsg, wParam, lParam);
     }
 
-    case WM_CTLCOLORSTATIC: // v1.2 深色：静态文本
-        if (g_bDark) {
+    case WM_CTLCOLORSTATIC: // static text / checkbox
+    case WM_CTLCOLORBTN:
+        {
             HDC hdcCtl = (HDC)wParam;
-            SetTextColor(hdcCtl, RGB(235, 235, 235));
-            SetBkColor(hdcCtl, RGB(32, 32, 32));
+            SetTextColor(hdcCtl, g_bDark ? RGB(235, 235, 235) : RGB(0, 0, 0));
+            SetBkColor(hdcCtl, g_bDark ? RGB(32, 32, 32) : RGB(255, 255, 255));
             return (LRESULT)g_hbrBg;
         }
-        return DefWindowProc(hwnd, uMsg, wParam, lParam);
 
-    case WM_CTLCOLOREDIT:   // v1.2 深色：输入框 / 下拉框
+    case WM_CTLCOLOREDIT:   // edit / combo edit field
     case WM_CTLCOLORLISTBOX:
-        if (g_bDark) {
+        {
             HDC hdcCtl = (HDC)wParam;
-            SetTextColor(hdcCtl, RGB(235, 235, 235));
-            SetBkColor(hdcCtl, RGB(45, 45, 45));
+            SetTextColor(hdcCtl, g_bDark ? RGB(235, 235, 235) : RGB(0, 0, 0));
+            SetBkColor(hdcCtl, g_bDark ? RGB(45, 45, 45) : RGB(255, 255, 255));
             return (LRESULT)g_hbrEdit;
         }
-        return DefWindowProc(hwnd, uMsg, wParam, lParam);
 
     case WM_SETTINGCHANGE: // v1.2 跟随系统：系统主题切换时自动重着色
         if (g_ThemeMode == 0 && SystemDarkModeEnabled() != g_bDark) ApplyTheme();
@@ -664,66 +962,30 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
         if (wParam == SIZE_MINIMIZED) break;
         int cx = LOWORD(lParam);
         int cy = HIWORD(lParam);
-
-        MoveWindow(g_hEditAddress, DPIScale(260), DPIScale(12), cx - DPIScale(640), DPIScale(24), TRUE);
-        MoveWindow(g_hTxtFilter, cx - DPIScale(370), DPIScale(15), DPIScale(40), DPIScale(20), TRUE);
-        MoveWindow(g_hComboFilter, cx - DPIScale(330), DPIScale(12), DPIScale(300), DPIScale(400), TRUE);
-
-        MoveWindow(g_hGroupFilter, DPIScale(10), DPIScale(42), cx - DPIScale(20), DPIScale(60), TRUE);
-        MoveWindow(g_hTxtInc, DPIScale(20), DPIScale(65), DPIScale(80), DPIScale(20), TRUE);
-        MoveWindow(g_hEditInc, DPIScale(100), DPIScale(62), DPIScale(150), DPIScale(24), TRUE);
-        MoveWindow(g_hTxtExc, DPIScale(270), DPIScale(65), DPIScale(80), DPIScale(20), TRUE);
-        MoveWindow(g_hEditExc, DPIScale(350), DPIScale(62), DPIScale(150), DPIScale(24), TRUE);
-        MoveWindow(g_hTxtSize, cx - DPIScale(350), DPIScale(65), DPIScale(60), DPIScale(20), TRUE);
-        MoveWindow(g_hEditSizeMin, cx - DPIScale(280), DPIScale(62), DPIScale(60), DPIScale(24), TRUE);
-        MoveWindow(g_hTxtSizeTo, cx - DPIScale(210), DPIScale(65), DPIScale(20), DPIScale(20), TRUE);
-        MoveWindow(g_hEditSizeMax, cx - DPIScale(180), DPIScale(62), DPIScale(60), DPIScale(24), TRUE);
-
-        // v1.5: 选择按钮栏和列表区域计算（左右分栏可拖拽）
-        if (g_SplitX <= 0)
-            g_SplitX = DPIScale(10) + ((cx - DPIScale(30)) * g_SplitPermille) / 1000;
-        int minSplit = DPIScale(212);
-        int maxSplit = cx - DPIScale(322);
-        if (maxSplit < minSplit) maxSplit = minSplit;
-        if (g_SplitX < minSplit) g_SplitX = minSplit;
-        if (g_SplitX > maxSplit) g_SplitX = maxSplit;
-        int listW = g_SplitX - DPIScale(12);  // 左列表宽（x 从 10 起，分隔槽右侧留空）
-        int rightX = g_SplitX + DPIScale(4);  // 右列表起点
-        int rightW = cx - rightX - DPIScale(10);
-        int listY = DPIScale(140);
-        int listHeight = cy - listY - DPIScale(100);
-        if (listHeight < DPIScale(100)) listHeight = DPIScale(100);
-
-        MoveWindow(g_hBtnSelAllL, DPIScale(10), DPIScale(110), DPIScale(60), DPIScale(25), TRUE);
-        MoveWindow(g_hBtnInvSelL, DPIScale(80), DPIScale(110), DPIScale(60), DPIScale(25), TRUE);
-        MoveWindow(g_hBtnSelAllR, rightX, DPIScale(110), DPIScale(60), DPIScale(25), TRUE);
-        MoveWindow(g_hBtnInvSelR, rightX + DPIScale(70), DPIScale(110), DPIScale(60), DPIScale(25), TRUE);
-        MoveWindow(g_hBtnExportR, rightX + DPIScale(140), DPIScale(110), DPIScale(90), DPIScale(25), TRUE);
-        MoveWindow(g_hBtnSettings, rightX + DPIScale(232), DPIScale(110), DPIScale(76), DPIScale(25), TRUE);
-
-        MoveWindow(g_hFileList, DPIScale(10), listY, listW, listHeight, TRUE);
-        MoveWindow(g_hHardlinkList, rightX, listY, rightW, listHeight, TRUE);
-
-        // 底部按钮栏
-        int btnY = cy - DPIScale(85);
-        MoveWindow(g_hBtnRefresh, DPIScale(10), btnY, DPIScale(120), DPIScale(35), TRUE);
-        MoveWindow(g_hBtnAnalyze, DPIScale(140), btnY, DPIScale(130), DPIScale(35), TRUE);
-        MoveWindow(g_hBtnCreate, DPIScale(280), btnY, DPIScale(140), DPIScale(35), TRUE);
-        MoveWindow(g_hBtnRestore, DPIScale(430), btnY, DPIScale(130), DPIScale(35), TRUE);
-        MoveWindow(g_hBtnDelDup, DPIScale(570), btnY, DPIScale(140), DPIScale(35), TRUE);
-        MoveWindow(g_hChkSlink, DPIScale(720), btnY + DPIScale(3), DPIScale(130), DPIScale(28), TRUE); // v1.3
-
-        int btnY2 = cy - DPIScale(40);
-        int progW = DPIScale(180);
-        int progX = cx - DPIScale(120) - progW - DPIScale(10);
-        int scanX = DPIScale(10);
-        int scanW = progX - scanX - DPIScale(10);
-        if (scanW < DPIScale(80)) scanW = DPIScale(80);
-        MoveWindow(g_hTxtScanInfo, scanX, btnY2 + DPIScale(2), scanW, DPIScale(18), TRUE);
-        MoveWindow(g_hProgressBar, progX, btnY2 + DPIScale(2), progW, DPIScale(16), TRUE);
-        MoveWindow(g_hTxtTotalSaved, scanX, btnY2 + DPIScale(20), progX + progW - scanX, DPIScale(18), TRUE);
-        MoveWindow(g_hBtnAbout, cx - DPIScale(110), btnY2, DPIScale(100), DPIScale(35), TRUE);
+        LayoutControls(cx, cy);
+        RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE | RDW_UPDATENOW);
         break;
+    }
+
+    case WM_DPICHANGED: {
+        g_DPI = HIWORD(wParam);
+        RECT* prc = (RECT*)lParam;
+        if (prc) SetWindowPos(hwnd, NULL, prc->left, prc->top,
+                              prc->right - prc->left, prc->bottom - prc->top,
+                              SWP_NOZORDER | SWP_NOACTIVATE);
+        ApplyFontToUI();
+        SetListColumnWidths();
+        RECT rc; GetClientRect(hwnd, &rc);
+        LayoutControls(rc.right, rc.bottom);
+        RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE | RDW_UPDATENOW);
+        return 0;
+    }
+
+    case WM_ERASEBKGND: {
+        if (!g_hbrBg) return DefWindowProc(hwnd, uMsg, wParam, lParam);
+        RECT rc; GetClientRect(hwnd, &rc);
+        FillRect((HDC)wParam, &rc, g_hbrBg);
+        return 1;
     }
 
     case WM_USER_UPDATE_PROGRESS:
@@ -791,39 +1053,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
                 g_CurrentSortAsc = g_SortAscRight;
             }
 
-            SendMessage(hList, LVM_SORTITEMSEX, (WPARAM)hList, (LPARAM)CompareFuncEx);
+            SortContext sc = { hList, g_CurrentSortColumn, g_CurrentSortAsc };
+            SendMessage(hList, LVM_SORTITEMS, (WPARAM)&sc, (LPARAM)CompareFuncEx);
         }
         // v1.2 深色模式：列表表头自绘兜底（新系统由 DarkMode_Explorer 主题处理）
-        if (g_bDark && lpnmh->code == NM_CUSTOMDRAW &&
-            (lpnmh->hwndFrom == ListView_GetHeader(g_hFileList) || lpnmh->hwndFrom == ListView_GetHeader(g_hHardlinkList))) {
-            LPNMCUSTOMDRAW phdc = (LPNMCUSTOMDRAW)lParam;
-            if (phdc->dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
-            if (phdc->dwDrawStage == CDDS_ITEMPREPAINT) {
-                HWND hHdr = lpnmh->hwndFrom;
-                HDC hdc = phdc->hdc; RECT rc = phdc->rc;
-                HBRUSH hbr = CreateSolidBrush(RGB(45, 45, 45));
-                FillRect(hdc, &rc, hbr); DeleteObject(hbr);
-                HPEN hpen = CreatePen(PS_SOLID, 1, RGB(70, 70, 70));
-                HPEN oldPen = (HPEN)SelectObject(hdc, hpen);
-                MoveToEx(hdc, rc.right - 1, rc.top, NULL); LineTo(hdc, rc.right - 1, rc.bottom);
-                MoveToEx(hdc, rc.left, rc.bottom - 1, NULL); LineTo(hdc, rc.right, rc.bottom - 1);
-                SelectObject(hdc, oldPen); DeleteObject(hpen);
-                wchar_t htxt[256] = { 0 };
-                HDITEM hdi = { 0 }; hdi.mask = HDI_TEXT; hdi.pszText = htxt; hdi.cchTextMax = _countof(htxt);
-                SendMessage(hHdr, HDM_GETITEM, (WPARAM)phdc->dwItemSpec, (LPARAM)&hdi);
-                HFONT oldF = (HFONT)SelectObject(hdc, GetAppFont());
-                SetBkMode(hdc, TRANSPARENT); SetTextColor(hdc, RGB(235, 235, 235));
-                rc.left += DPIScale(6);
-                DrawText(hdc, htxt, -1, &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                SelectObject(hdc, oldF);
-                return CDRF_SKIPDEFAULT;
-            }
-        }
+
         if ((lpnmh->idFrom == ID_LIST_FILE || lpnmh->idFrom == ID_LIST_HARDLINK) && lpnmh->code == NM_CUSTOMDRAW) {
             LPNMLVCUSTOMDRAW lplvcd = (LPNMLVCUSTOMDRAW)lParam;
             if (lplvcd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
             if (lplvcd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
-                DWORD attr = (DWORD)lplvcd->nmcd.lItemlParam;
+                RowData* rd = (RowData*)lplvcd->nmcd.lItemlParam;
+                DWORD attr = rd ? rd->attr : 0;
                 BOOL bHidden = (attr & FILE_ATTRIBUTE_HIDDEN) != 0;
                 BOOL bReadOnly = (attr & FILE_ATTRIBUTE_READONLY) != 0;
                 if (bHidden && bReadOnly) lplvcd->clrText = g_bDark ? RGB(205, 130, 225) : RGB(128, 0, 128);
@@ -831,16 +1071,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
                 else if (bReadOnly) lplvcd->clrText = g_bDark ? RGB(115, 170, 255) : RGB(0, 0, 255);
                 else lplvcd->clrText = g_bDark ? RGB(235, 235, 235) : RGB(0, 0, 0);
 
-                // 右侧重复列表：同一 SHA256 组用交替底色，方便区分L"哪几行是一伙的"
                 if (lpnmh->idFrom == ID_LIST_HARDLINK) {
-                    wchar_t sha[128] = { 0 };
-                    GetListViewSubItemText(g_hHardlinkList, (int)lplvcd->nmcd.dwItemSpec, 3, sha, _countof(sha));
-                    int parity = 0;
-                    EnterCriticalSection(&g_csParity);
-                    std::map<std::wstring, int>::iterator git = g_GroupParity.find(sha);
-                    if (git != g_GroupParity.end()) parity = git->second;
-                    LeaveCriticalSection(&g_csParity);
-                                        if (g_bDark) lplvcd->clrTextBk = parity ? RGB(52, 61, 71) : RGB(38, 38, 38);
+                    int parity = rd ? rd->parity : 0;
+                    if (g_bDark) lplvcd->clrTextBk = parity ? RGB(52, 61, 71) : RGB(38, 38, 38);
                     else lplvcd->clrTextBk = parity ? RGB(226, 239, 252) : RGB(255, 255, 255);
                 }
                 return CDRF_NEWFONT;
@@ -878,6 +1111,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_COMMAND:
+        if (g_bClosing) break;
         if (HIWORD(wParam) == CBN_SELCHANGE && LOWORD(wParam) == ID_COMBO_DISK) {
             int idx = (int)SendMessage(g_hComboDisk, CB_GETCURSEL, 0, 0);
             wchar_t comboRaw[2048];
@@ -921,11 +1155,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
                 g_bScanning = TRUE; g_bCancelAnalysis = FALSE;
                 SetWindowText(g_hTxtTotalSaved, TR(S_WAIT_ANALYZE));
                 SendMessage(g_hProgressBar, PBM_SETPOS, 0, 0);
-                SendMessage(g_hFileList, LVM_DELETEALLITEMS, 0, 0);
-                SendMessage(g_hHardlinkList, LVM_DELETEALLITEMS, 0, 0);
+                ClearListRows(g_hFileList);
+                ClearListRows(g_hHardlinkList);
+                g_AnalysisStamps.clear();
                 g_AnchorL = g_AnchorR = -1; // v1.3: 列表清空后锚点复位
                 SetWindowText(g_hBtnRefresh, TR(S_STOP_SCAN));
-                { HANDLE hT = (HANDLE)_beginthreadex(NULL, 0, ScanDirectoryThread, NULL, 0, NULL); if (hT) CloseHandle(hT); }
+                if (!StartWorker(ScanDirectoryThread)) {
+                    g_bScanning = FALSE;
+                    SetWindowText(g_hBtnRefresh, TR(S_BTN_REFRESH));
+                    MessageBox(hwnd, TR(S_MSG_THREAD_FAIL), TR(S_T_ERROR), MB_OK | MB_ICONERROR);
+                }
                 break;
 
             case ID_BTN_ANALYZE: {
@@ -961,10 +1200,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
                 g_nAclFixed = 0; // v1.3
 
                 SendMessage(g_hProgressBar, PBM_SETPOS, 0, 0);
-                SendMessage(g_hHardlinkList, LVM_DELETEALLITEMS, 0, 0);
+                ClearListRows(g_hHardlinkList);
                 g_AnchorL = g_AnchorR = -1; // v1.3: 列表清空后锚点复位
                 SetWindowText(g_hBtnAnalyze, TR(S_STOP_ANALYZE));
-                { HANDLE hT = (HANDLE)_beginthreadex(NULL, 0, AnalyzeDirectoryThread, NULL, 0, NULL); if (hT) CloseHandle(hT); }
+                if (!StartWorker(AnalyzeDirectoryThread)) {
+                    g_bScanning = FALSE;
+                    SetWindowText(g_hBtnAnalyze, TR(S_BTN_ANALYZE));
+                    MessageBox(hwnd, TR(S_MSG_THREAD_FAIL), TR(S_T_ERROR), MB_OK | MB_ICONERROR);
+                }
                 break;
             }
 
@@ -1019,13 +1262,68 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
                 g_szLastMapPath[0] = L'\0'; // v1.7：新一轮创建前清掉上一份映射路径
                 g_bScanning = TRUE; g_bCancelAnalysis = FALSE;
                 SetWindowText(g_hBtnCreate, TR(S_STOP_CREATE));
-                { HANDLE hT = (HANDLE)_beginthreadex(NULL, 0, CreateHardlinksThread, NULL, 0, NULL); if (hT) CloseHandle(hT); }
+                g_bCreateCancelled = FALSE;
+                if (!StartWorker(CreateHardlinksThread)) {
+                    g_bScanning = FALSE;
+                    SetWindowText(g_hBtnCreate, g_bSlinkMode ? TR(S_BTN_CREATE_SL) : TR(S_BTN_CREATE));
+                    MessageBox(hwnd, TR(S_MSG_THREAD_FAIL), TR(S_T_ERROR), MB_OK | MB_ICONERROR);
+                }
                 break;
             }
 
             case ID_BTN_EXPORT_R: ExportHardlinkList(hwnd); break;
             case ID_BTN_SYNC_MAP: SyncFromHardlinkMap(hwnd); break; // v1.7
             case ID_BTN_DELETE_DUPS: DoDeleteDuplicates(hwnd); break;
+            case ID_BTN_RESTORE_SLINK: {
+                if (g_bScanning) break;
+                int totalRows = (int)SendMessage(g_hHardlinkList, LVM_GETITEMCOUNT, 0, 0);
+                int checkedRows = 0;
+                for (int i = 0; i < totalRows; i++)
+                    if (ListView_GetCheckState(g_hHardlinkList, i)) checkedRows++;
+                std::vector<std::wstring> unlinkTargets;
+                for (int i = 0; i < totalRows; i++) {
+                    if (checkedRows > 0 && !ListView_GetCheckState(g_hHardlinkList, i)) continue;
+                    if (checkedRows == 0) {
+                        LVITEM sel = { 0 }; sel.mask = LVIF_STATE; sel.stateMask = LVIS_SELECTED;
+                        sel.iItem = i; sel.iSubItem = 0;
+                        SendMessage(g_hHardlinkList, LVM_GETITEM, 0, (LPARAM)&sel);
+                        if (!(sel.state & LVIS_SELECTED)) continue;
+                    }
+                    wchar_t path[2048] = { 0 }, hl[8] = { 0 };
+                    GetListViewSubItemText(g_hHardlinkList, i, 0, path, _countof(path));
+                    GetListViewSubItemText(g_hHardlinkList, i, 4, hl, _countof(hl));
+                    if (wcscmp(hl, L"1") != 0 || !path[0]) continue;
+                    wchar_t full[2048];
+                    if (wcschr(path, L'\\')) lstrcpyn(full, path, _countof(full));
+                    else GetSafeFullPath(g_CurrentPath, path, full, _countof(full));
+                    if (IsProtectedPath(full)) continue;
+                    unlinkTargets.push_back(full);
+                }
+                if (unlinkTargets.empty()) {
+                    MessageBox(hwnd, TR(S_MSG_NO_UNLINK), TR(S_T_TIP), MB_OK | MB_ICONINFORMATION);
+                    break;
+                }
+                wchar_t ask[512];
+                swprintf(ask, _countof(ask), TR(S_MSG_UNLINK_ASK), unlinkTargets.size());
+                if (MessageBox(hwnd, ask, TR(S_T_UNLINK), MB_YESNO | MB_ICONWARNING) != IDYES) break;
+                size_t ok = 0, fail = 0;
+                for (size_t i = 0; i < unlinkTargets.size(); i++)
+                    if (BreakHardlink(unlinkTargets[i].c_str())) ok++; else fail++;
+                wchar_t done[256];
+                swprintf(done, _countof(done), TR(S_MSG_UNLINK_DONE), ok, fail);
+                MessageBox(hwnd, done, TR(S_T_DONE), MB_OK | MB_ICONINFORMATION);
+                SendMessage(hwnd, WM_COMMAND, MAKEWPARAM(ID_BTN_REFRESH, BN_CLICKED), 0);
+                break;
+            }
+            case ID_BTN_ABOUT:
+                MessageBox(hwnd, TR(S_MSG_ABOUT), TR(S_BTN_ABOUT), MB_OK | MB_ICONINFORMATION);
+                break;
+            case ID_CHK_SLINK:
+                if (g_bScanning) break;
+                g_bSlinkMode = !g_bSlinkMode;
+                SetWindowText(g_hBtnCreate, g_bSlinkMode ? TR(S_BTN_CREATE_SL) : TR(S_BTN_CREATE));
+                InvalidateRect(g_hChkSlink, NULL, TRUE);
+                break;
             case ID_BTN_SETTINGS: { // 设置：语言 / 主题 / 字号 级联菜单
                 HMENU hLangMenu = CreatePopupMenu();
                 AppendThemedItem(hLangMenu, IDM_LANG_AUTO, TR(S_MENU_FOLLOW));
@@ -1051,18 +1349,22 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
                 AppendThemedSub(hSettings, hThemeMenu, TR(S_BTN_THEME));
                 AppendThemedSub(hSettings, hFontMenu, TR(S_BTN_FONT));
                 RECT brc; GetWindowRect(g_hBtnSettings, &brc);
+                SetForegroundWindow(hwnd);
                 TrackPopupMenu(hSettings, TPM_LEFTALIGN | TPM_TOPALIGN, brc.left, brc.bottom, 0, hwnd, NULL);
+                PostMessage(hwnd, WM_NULL, 0, 0);
                 DestroyMenu(hSettings);
                 break;
             }
             }
         }
 
-        if (HIWORD(wParam) == 0) {
-            HWND hFocus = GetFocus();
-            BOOL isHardlinkList = (hFocus == g_hHardlinkList);
-            HWND hActiveList = isHardlinkList ? g_hHardlinkList : g_hFileList;
-            int selIdx = (int)SendMessage(hActiveList, LVM_GETNEXTITEM, -1, LVNI_SELECTED);
+        if (HIWORD(wParam) == 0 && LOWORD(wParam) >= 2000) {
+            HWND hActiveList = g_hCtxList;
+            if (!hActiveList) hActiveList = (GetFocus() == g_hHardlinkList) ? g_hHardlinkList : g_hFileList;
+            BOOL isHardlinkList = (hActiveList == g_hHardlinkList);
+            int selIdx = (g_hCtxList && g_iCtxItem >= 0)
+                ? g_iCtxItem
+                : (int)SendMessage(hActiveList, LVM_GETNEXTITEM, -1, LVNI_SELECTED);
             wchar_t selText[2048] = { 0 };
             if (selIdx != -1) GetListViewSubItemText(hActiveList, selIdx, 0, selText, 2048);
 
@@ -1136,6 +1438,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
         break;
 
     case WM_USER_SCAN_DONE: {
+        if (g_hWorkerThread) { CloseHandle(g_hWorkerThread); g_hWorkerThread = NULL; }
         g_bScanning = FALSE; g_bCancelAnalysis = FALSE;
         SendMessage(g_hProgressBar, PBM_SETPOS, 0, 0);
         SetWindowText(g_hBtnRefresh, TR(S_BTN_REFRESH));
@@ -1148,6 +1451,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_USER_ANALYZE_DONE: {
+        if (g_hWorkerThread) { CloseHandle(g_hWorkerThread); g_hWorkerThread = NULL; }
         g_bScanning = FALSE; g_bCancelAnalysis = FALSE;
         SendMessage(g_hProgressBar, PBM_SETRANGE32, 0, 100);
         SendMessage(g_hProgressBar, PBM_SETPOS, 100, 0);
@@ -1156,16 +1460,28 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
         SetWindowText(g_hBtnAnalyze, TR(S_BTN_ANALYZE));
         SetWindowText(g_hBtnCreate, g_bSlinkMode ? TR(S_BTN_CREATE_SL) : TR(S_BTN_CREATE)); // v1.3
 
-        wchar_t totalBuf[128]; FormatSize(g_llTotalSavedSpace, totalBuf, _countof(totalBuf));
-        double dElapsed = g_StatElapsedMs / 1000.0;
-        wchar_t finalStr[320];
-        swprintf(finalStr, _countof(finalStr), TR(S_STATS_FMT),
-                 totalBuf, g_StatGroupCount, g_StatDupFileCount, dElapsed);
-        SetWindowText(g_hTxtTotalSaved, finalStr);
-
         BOOL bCancelled = (BOOL)lParam; size_t count = (size_t)wParam;
-        if (bCancelled) MessageBox(hwnd, TR(S_MSG_ANALYZE_CANCELLED), TR(S_T_TIP), MB_OK | MB_ICONINFORMATION);
+        if (bCancelled) {
+            ClearListRows(g_hHardlinkList);
+            SendMessage(g_hProgressBar, PBM_SETPOS, 0, 0);
+            EnterCriticalSection(&g_csParity);
+            g_GroupParity.clear();
+            LeaveCriticalSection(&g_csParity);
+            g_AnalysisStamps.clear();
+            g_StatGroupCount = 0;
+            g_StatDupFileCount = 0;
+            g_llTotalSavedSpace = 0;
+            SetWindowText(g_hTxtTotalSaved, TR(S_TOTAL_SAVED_INIT));
+            if (!g_bClosing) MessageBox(hwnd, TR(S_MSG_ANALYZE_CANCELLED), TR(S_T_TIP), MB_OK | MB_ICONINFORMATION);
+        }
         else {
+            wchar_t totalBuf[128]; FormatSize(g_llTotalSavedSpace, totalBuf, _countof(totalBuf));
+            double dElapsed = g_StatElapsedMs / 1000.0;
+            wchar_t finalStr[320];
+            swprintf(finalStr, _countof(finalStr), TR(S_STATS_FMT),
+                     totalBuf, g_StatGroupCount, g_StatDupFileCount, dElapsed);
+            SetWindowText(g_hTxtTotalSaved, finalStr);
+
             wchar_t msg[800]; // v1.3: 可能拼接权限接管统计
             swprintf(msg, _countof(msg),
                 TR(S_MSG_ANALYZE_DONE),
@@ -1176,12 +1492,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
                 lstrcat(msg, L"\n");
                 lstrcat(msg, aclLine);
             }
-            MessageBox(hwnd, msg, TR(S_T_ANALYZE_DONE), MB_OK | MB_ICONINFORMATION);
+            if (!g_bClosing) MessageBox(hwnd, msg, TR(S_T_ANALYZE_DONE), MB_OK | MB_ICONINFORMATION);
         }
         break;
     }
 
     case WM_USER_CREATE_DONE: {
+        if (g_hWorkerThread) { CloseHandle(g_hWorkerThread); g_hWorkerThread = NULL; }
         g_bScanning = FALSE; g_bCancelAnalysis = FALSE;
         SendMessage(g_hProgressBar, PBM_SETPOS, 0, 0);
         SetWindowText(g_hBtnRefresh, TR(S_BTN_REFRESH));
@@ -1190,34 +1507,67 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
 
         size_t successCount = (size_t)wParam;
         size_t failCount = (size_t)lParam;
+        BOOL cancelled = g_bCreateCancelled;
+        g_bCreateCancelled = FALSE;
 
-        wchar_t msg[1600]; // v1.3: 软连接模式可能拼接失败原因提示
-        swprintf(msg, _countof(msg), g_bSlinkMode ? TR(S_MSG_CREATE_DONE_SL) : TR(S_MSG_CREATE_DONE), successCount, failCount);
-        if (!g_bSlinkMode && g_szLastMapPath[0]) { // v1.7：硬链接建好后附带映射表位置
-            wchar_t mapLine[2200];
-            swprintf(mapLine, _countof(mapLine), TR(S_MSG_MAP_SAVED), g_szLastMapPath);
-            lstrcat(msg, mapLine);
+        if (cancelled) {
+            if (!g_bClosing) MessageBox(hwnd, TR(S_MSG_CREATE_CANCELLED), TR(S_T_OP_DONE), MB_OK | MB_ICONINFORMATION);
         }
-        if (g_nAclFixed > 0) {
-            wchar_t aclLine[224];
-            swprintf(aclLine, _countof(aclLine), TR(S_ACL_COUNT_FMT), (size_t)g_nAclFixed);
-            lstrcat(msg, L"\n");
-            lstrcat(msg, aclLine);
+        else {
+            wchar_t msg[8192]; // v1.3: 软连接模式可能拼接失败原因提示
+            swprintf(msg, _countof(msg), g_bSlinkMode ? TR(S_MSG_CREATE_DONE_SL) : TR(S_MSG_CREATE_DONE), successCount, failCount);
+            if (!g_bSlinkMode && g_szLastMapPath[0]) { // v1.7：硬链接建好后附带映射表位置
+                wchar_t mapLine[2200];
+                swprintf(mapLine, _countof(mapLine), TR(S_MSG_MAP_SAVED), g_szLastMapPath);
+                lstrcat(msg, mapLine);
+            }
+            if (g_nAclFixed > 0) {
+                wchar_t aclLine[224];
+                swprintf(aclLine, _countof(aclLine), TR(S_ACL_COUNT_FMT), (size_t)g_nAclFixed);
+                lstrcat(msg, L"\n");
+                lstrcat(msg, aclLine);
+            }
+            if (g_bSlinkMode && failCount > 0) {
+                lstrcat(msg, L"\n\n");
+                lstrcat(msg, TR(S_MSG_SL_FAIL_HINT));
+            }
+            if (!g_bClosing) MessageBox(hwnd, msg, TR(S_T_OP_DONE), MB_OK | MB_ICONINFORMATION);
         }
-        if (g_bSlinkMode && failCount > 0) {
-            lstrcat(msg, L"\n\n");
-            lstrcat(msg, TR(S_MSG_SL_FAIL_HINT));
-        }
-        MessageBox(hwnd, msg, TR(S_T_OP_DONE), MB_OK | MB_ICONINFORMATION);
 
-        SendMessage(hwnd, WM_COMMAND, MAKEWPARAM(ID_BTN_REFRESH, BN_CLICKED), 0);
+        if (!g_bClosing) SendMessage(hwnd, WM_COMMAND, MAKEWPARAM(ID_BTN_REFRESH, BN_CLICKED), 0);
         break;
     }
 
     case WM_CONTEXTMENU:
         if ((HWND)wParam == g_hFileList || ((HWND)wParam == g_hHardlinkList)) {
-            POINT pt; pt.x = LOWORD(lParam); pt.y = HIWORD(lParam);
-            ShowFileContextMenu(hwnd, pt, (HWND)wParam == g_hHardlinkList);
+            HWND hList = (HWND)wParam;
+            POINT pt = { 0, 0 };
+            int keyboardItem = -1;
+            if (lParam == -1) {
+                keyboardItem = (int)SendMessage(hList, LVM_GETNEXTITEM, -1, LVNI_SELECTED);
+                if (keyboardItem < 0) break;
+                RECT irc; ListView_GetItemRect(hList, keyboardItem, &irc, LVIR_BOUNDS);
+                pt.x = (irc.left + irc.right) / 2;
+                pt.y = (irc.top + irc.bottom) / 2;
+                ClientToScreen(hList, &pt);
+            }
+            else {
+                pt.x = (int)(short)LOWORD(lParam);
+                pt.y = (int)(short)HIWORD(lParam);
+            }
+            POINT cpt = pt;
+            ScreenToClient(hList, &cpt);
+            LVHITTESTINFO hti = { 0 };
+            hti.pt = cpt;
+            int item = ListView_SubItemHitTest(hList, &hti);
+            if (item < 0) item = keyboardItem;
+            g_hCtxList = hList;
+            g_iCtxItem = item;
+            if (item >= 0 && !(ListView_GetItemState(hList, item, LVIS_SELECTED) & LVIS_SELECTED))
+                ListView_SetItemState(hList, item, LVIS_SELECTED, LVIS_SELECTED);
+            ShowFileContextMenu(hwnd, pt, hList == g_hHardlinkList);
+            g_hCtxList = NULL;
+            g_iCtxItem = -1;
         }
         break;
     case WM_DROPFILES: {
@@ -1239,40 +1589,46 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
         DragFinish(hDrop);
         break;
     }
-    case WM_SETCURSOR: // 悬停分栏线变左右箭头（严格限定在左右列表的高度范围内，不影响上方编辑框等控件）
-        if (LOWORD(lParam) == HTCLIENT && g_SplitX > 0) {
+    case WM_SETCURSOR: // splitter hover
+        if (g_bDragSplit || (LOWORD(lParam) == HTCLIENT && g_SplitX > 0)) {
             POINT spt; GetCursorPos(&spt); ScreenToClient(hwnd, &spt);
             RECT crc; GetClientRect(hwnd, &crc);
             int zoneTop = DPIScale(140);
             int zoneBottom = crc.bottom - DPIScale(100);
-            if (spt.y >= zoneTop && spt.y <= zoneBottom) {
+            if (g_bDragSplit || (spt.y >= zoneTop && spt.y <= zoneBottom)) {
                 int d = spt.x - g_SplitX; if (d < 0) d = -d;
-                if (d <= DPIScale(3)) { SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_SIZEWE)); return TRUE; }
+                if (g_bDragSplit || d <= DPIScale(4)) {
+                    SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_SIZEWE));
+                    return TRUE;
+                }
             }
         }
         return DefWindowProcW(hwnd, uMsg, wParam, lParam);
 
-    case WM_LBUTTONDOWN: // 命中分栏线开始拖拽（同样仅限列表区域高度内）
+    case WM_LBUTTONDOWN: // splitter drag start
         if (g_SplitX > 0) {
             RECT crc; GetClientRect(hwnd, &crc);
             int y = (int)(short)HIWORD(lParam);
             if (y >= DPIScale(140) && y <= crc.bottom - DPIScale(100)) {
                 int d = (int)(short)LOWORD(lParam) - g_SplitX; if (d < 0) d = -d;
-                if (d <= DPIScale(3)) { g_bDragSplit = TRUE; SetCapture(hwnd); }
+                if (d <= DPIScale(4)) {
+                    g_bDragSplit = TRUE;
+                    SetFocus(hwnd);
+                    SetCapture(hwnd);
+                }
             }
         }
         break;
 
-    case WM_MOUSEMOVE: // v1.5: 拖拽中实时重排
+    case WM_MOUSEMOVE: // splitter drag: batched layout, one repaint per move
         if (g_bDragSplit && GetCapture() == hwnd) {
             RECT crc; GetClientRect(hwnd, &crc);
             g_SplitX = (int)(short)LOWORD(lParam);
             SendMessage(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(crc.right, crc.bottom));
-            InvalidateRect(hwnd, NULL, TRUE);
         }
         break;
 
-    case WM_LBUTTONUP: // v1.5: 结束拖拽并记住分栏比例
+    case WM_LBUTTONUP: // splitter drag end
         if (g_bDragSplit) {
             g_bDragSplit = FALSE;
             if (GetCapture() == hwnd) ReleaseCapture();
@@ -1287,18 +1643,67 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
         }
         break;
 
-    case WM_PAINT: { // v1.5: 画分栏分隔槽
+    case WM_CAPTURECHANGED:
+        if (g_bDragSplit) g_bDragSplit = FALSE;
+        break;
+
+    case WM_NEXTDLGCTL:
+        if (wParam) {
+            SetFocus((HWND)wParam);
+        }
+        else {
+            HWND next = GetNextDlgTabItem(hwnd, GetFocus(), lParam ? TRUE : FALSE);
+            if (next) SetFocus(next);
+        }
+        return 0;
+
+    case WM_PAINT: { // splitter groove
         PAINTSTRUCT ps; HDC hdc = BeginPaint(hwnd, &ps);
-        if (g_SplitX > 0) { // 分隔槽同样只画到列表区域高度
-            RECT grc = { g_SplitX - DPIScale(2), DPIScale(140), g_SplitX + DPIScale(2), ps.rcPaint.bottom - DPIScale(100) };
-            HBRUSH hbr = CreateSolidBrush(g_bDark ? RGB(70, 70, 70) : RGB(204, 204, 204));
-            FillRect(hdc, &grc, hbr); DeleteObject(hbr);
+        if (g_SplitX > 0) {
+            RECT crc; GetClientRect(hwnd, &crc);
+            int top = DPIScale(140);
+            int bottom = crc.bottom - DPIScale(100);
+            if (bottom > top) {
+                RECT grc = { g_SplitX - DPIScale(2), top, g_SplitX + DPIScale(2), bottom };
+                HBRUSH hbr = CreateSolidBrush(g_bDark ? RGB(70, 70, 70) : RGB(204, 204, 204));
+                FillRect(hdc, &grc, hbr); DeleteObject(hbr);
+            }
         }
         EndPaint(hwnd, &ps);
         return 0;
     }
 
-    case WM_DESTROY: PostQuitMessage(0); break;
+    case WM_CLOSE:
+        if (g_bScanning) {
+            if (MessageBox(hwnd, TR(S_MSG_CLOSE_ASK), TR(S_T_CLOSE), MB_YESNO | MB_ICONWARNING) != IDYES)
+                break;
+            g_bClosing = TRUE;
+            EnableWindow(hwnd, FALSE);
+            g_bCancelAnalysis = TRUE;
+            if (g_hWorkerThread) {
+                DWORD wr = PumpWaitForWorker(5000);
+                if (wr == WAIT_TIMEOUT) {
+                    EnableWindow(hwnd, TRUE);
+                    g_bClosing = FALSE;
+                    if (MessageBox(hwnd, TR(S_MSG_CLOSE_ASK), TR(S_T_CLOSE), MB_YESNO | MB_ICONWARNING) != IDYES)
+                        break;
+                    g_bClosing = TRUE;
+                    EnableWindow(hwnd, FALSE);
+                }
+            }
+        }
+        if (g_hWorkerThread) { CloseHandle(g_hWorkerThread); g_hWorkerThread = NULL; }
+        SaveWindowPlacement(hwnd);
+        DestroyWindow(hwnd);
+        break;
+
+    case WM_DESTROY:
+        if (!g_bScanning) {
+            ClearListRows(g_hFileList);
+            ClearListRows(g_hHardlinkList);
+        }
+        PostQuitMessage(0);
+        break;
     default: return DefWindowProc(hwnd, uMsg, wParam, lParam);
     }
     return 0;
@@ -1307,6 +1712,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
 unsigned __stdcall ScanDirectoryThread(void* pArguments) {
     wchar_t searchPath[2048]; GetSafeFullPath(g_CurrentPath, L"*.*", searchPath, 2048);
     g_llTotalSavedSpace = 0;
+    SendMessage(g_hFileList, WM_SETREDRAW, FALSE, 0);
+    SendMessage(g_hHardlinkList, WM_SETREDRAW, FALSE, 0);
+    ULONGLONG lastFlush = NowTick64();
 
     if (wcslen(g_CurrentPath) > 3) AddListItem(g_hFileList, L"..", L"", TR(S_UP_LEVEL), L"", NULL, FILE_ATTRIBUTE_DIRECTORY);
 
@@ -1314,6 +1722,16 @@ unsigned __stdcall ScanDirectoryThread(void* pArguments) {
     if (hFind != INVALID_HANDLE_VALUE) {
         do {
             if (g_bCancelAnalysis) break;
+            ULONGLONG nowTick = NowTick64();
+            if (nowTick - lastFlush >= 100) {
+                SendMessage(g_hFileList, WM_SETREDRAW, TRUE, 0);
+                SendMessage(g_hHardlinkList, WM_SETREDRAW, TRUE, 0);
+                RedrawWindow(g_hFileList, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW);
+                RedrawWindow(g_hHardlinkList, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW);
+                SendMessage(g_hFileList, WM_SETREDRAW, FALSE, 0);
+                SendMessage(g_hHardlinkList, WM_SETREDRAW, FALSE, 0);
+                lastFlush = nowTick;
+            }
             if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
 
             BOOL isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -1330,8 +1748,8 @@ unsigned __stdcall ScanDirectoryThread(void* pArguments) {
             if (isDir) { AddListItem(g_hFileList, fd.cFileName, L"", TR(S_FOLDER), L"", NULL, fd.dwFileAttributes); continue; }
 
             wchar_t fullPath[2048]; GetSafeFullPath(g_CurrentPath, fd.cFileName, fullPath, 2048);
-            AclRestore acl; // v1.3: ACL 兜底
-            HANDLE hFile = OpenFileExAcl(fullPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0, &acl);
+            HANDLE hFile = CreateFile(fullPath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      NULL, OPEN_EXISTING, 0, NULL);
             if (hFile != INVALID_HANDLE_VALUE) {
                 BY_HANDLE_FILE_INFORMATION fileInfo;
                 if (GetFileInformationByHandle(hFile, &fileInfo)) {
@@ -1339,21 +1757,25 @@ unsigned __stdcall ScanDirectoryThread(void* pArguments) {
                     wchar_t hlFlag[8];
                     swprintf(hlFlag, _countof(hlFlag), L"%d", fileInfo.nNumberOfLinks > 1 ? 1 : 0);
 
-                    if (fileInfo.nNumberOfLinks > 1) AddListItem(g_hHardlinkList, fd.cFileName, infoStr, sizeStr, L"", hlFlag, fd.dwFileAttributes);
-                    else AddListItem(g_hFileList, fd.cFileName, sizeStr, infoStr, hlFlag, NULL, fd.dwFileAttributes);
+                    if (fileInfo.nNumberOfLinks > 1) AddListItem(g_hHardlinkList, fd.cFileName, infoStr, sizeStr, L"", hlFlag, fd.dwFileAttributes, NULL, fileSize);
+                    else AddListItem(g_hFileList, fd.cFileName, sizeStr, infoStr, hlFlag, NULL, fd.dwFileAttributes, NULL, fileSize);
                 }
                 CloseHandle(hFile);
-                AclRestoreAccess(&acl); // v1.3: 只读打开，立即还原
             }
-            else AddListItem(g_hFileList, fd.cFileName, sizeStr, TR(S_NO_PERM), L"", NULL, fd.dwFileAttributes);
+            else AddListItem(g_hFileList, fd.cFileName, sizeStr, TR(S_NO_PERM), L"", NULL, fd.dwFileAttributes, NULL, fileSize);
         } while (FindNextFile(hFind, &fd));
         FindClose(hFind);
     }
 
+    SendMessage(g_hFileList, WM_SETREDRAW, TRUE, 0);
+    SendMessage(g_hHardlinkList, WM_SETREDRAW, TRUE, 0);
     g_CurrentSortList = g_hFileList;
     g_CurrentSortColumn = g_SortColLeft;
     g_CurrentSortAsc = g_SortAscLeft;
-    SendMessage(g_hFileList, LVM_SORTITEMSEX, (WPARAM)g_hFileList, (LPARAM)CompareFuncEx);
+    SortContext sc = { g_hFileList, g_SortColLeft, g_SortAscLeft };
+    SendMessage(g_hFileList, LVM_SORTITEMS, (WPARAM)&sc, (LPARAM)CompareFuncEx);
+    RedrawWindow(g_hFileList, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
+    RedrawWindow(g_hHardlinkList, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
     PostMessage(g_hMainWnd, WM_USER_SCAN_DONE, 0, 0);
     return 0;
 }
@@ -1400,9 +1822,39 @@ static ULONGLONG NowTick64() {
     return (ULONGLONG)GetTickCount(); // XP: 32-bit ms
 }
 
+static BOOL GetFileStamp(const wchar_t* path, FileStamp* st) {
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &fad)) return FALSE;
+    if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return FALSE;
+    st->size = ((LONGLONG)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+    st->mtime = fad.ftLastWriteTime;
+    return TRUE;
+}
+
+static BOOL FileStampMatches(const std::wstring& path) {
+    std::map<std::wstring, FileStamp>::iterator it = g_AnalysisStamps.find(path);
+    if (it == g_AnalysisStamps.end()) return FALSE;
+    FileStamp now;
+    if (!GetFileStamp(path.c_str(), &now)) return FALSE;
+    return now.size == it->second.size && CompareFileTime(&now.mtime, &it->second.mtime) == 0;
+}
+
+static std::wstring MakeBackupPath(const std::wstring& path) {
+    std::wstring bak = path + L".hlbak";
+    if (GetFileAttributesW(bak.c_str()) == INVALID_FILE_ATTRIBUTES) return bak;
+    for (int i = 1; i < 1000; i++) {
+        wchar_t suffix[32];
+        swprintf(suffix, _countof(suffix), L".hlbak%d", i);
+        bak = path + suffix;
+        if (GetFileAttributesW(bak.c_str()) == INVALID_FILE_ATTRIBUTES) return bak;
+    }
+    return L"";
+}
+
 unsigned __stdcall AnalyzeDirectoryThread(void* pArguments) {
     g_llTotalSavedSpace = 0;
     g_nScanCounter = 0;
+    g_AnalysisStamps.clear();
     std::vector<FileNode> allFiles;
 
     g_StatGroupCount = 0;
@@ -1410,6 +1862,7 @@ unsigned __stdcall AnalyzeDirectoryThread(void* pArguments) {
     EnterCriticalSection(&g_csParity);
     g_GroupParity.clear();
     LeaveCriticalSection(&g_csParity);
+    SendMessage(g_hHardlinkList, WM_SETREDRAW, FALSE, 0);
     ULONGLONG dwAnalyzeStart = NowTick64(); // v1.3: 64-bit counter, no wraparound
 
     swprintf(g_szScanFile, _countof(g_szScanFile), TR(S_COLLECTING));
@@ -1434,6 +1887,7 @@ unsigned __stdcall AnalyzeDirectoryThread(void* pArguments) {
         }
 
         size_t completedTasks = 0;
+        ULONGLONG lastUiTick = 0;
 
         for (std::map<LONGLONG, std::vector<size_t>>::iterator it = sizeMap.begin(); it != sizeMap.end(); ++it) {
             if (g_bCancelAnalysis) break;
@@ -1442,15 +1896,21 @@ unsigned __stdcall AnalyzeDirectoryThread(void* pArguments) {
                 for (size_t i = 0; i < it->second.size(); ++i) {
                     if (g_bCancelAnalysis) break;
                     FileNode& fn = allFiles[it->second[i]];
-                    swprintf(g_szScanFile, _countof(g_szScanFile), TR(S_HASHING_FMT), fn.fullPath.c_str());
-                    PostMessage(g_hMainWnd, WM_USER_UPDATE_SCANFILE, 0, 0);
+                    ULONGLONG nowTick = NowTick64();
+                    if (nowTick - lastUiTick >= 100) {
+                        swprintf(g_szScanFile, _countof(g_szScanFile), TR(S_HASHING_FMT), fn.fullPath.c_str());
+                        PostMessage(g_hMainWnd, WM_USER_UPDATE_SCANFILE, 0, 0);
+                        lastUiTick = nowTick;
+                    }
                     std::wstring hashVal;
                     if (CalculateFileSHA256(fn.fullPath.c_str(), hashVal)) {
                         hashMap[hashVal].push_back(it->second[i]);
                     }
                     completedTasks++;
-                    if (completedTasks % 5 == 0 || completedTasks == totalHashTasks) {
+                    ULONGLONG nowTick2 = NowTick64();
+                    if ((completedTasks % 5 == 0 && nowTick2 - lastUiTick >= 100) || completedTasks == totalHashTasks) {
                         PostMessage(g_hMainWnd, WM_USER_UPDATE_PROGRESS, completedTasks, totalHashTasks);
+                        lastUiTick = nowTick2;
                     }
                 }
 
@@ -1463,6 +1923,8 @@ unsigned __stdcall AnalyzeDirectoryThread(void* pArguments) {
                         std::vector<DWORD> linksOf(hit->second.size(), 0);
                         for (size_t k = 0; k < hit->second.size(); ++k) {
                             FileNode& fn = allFiles[hit->second[k]];
+                            FileStamp fs;
+                            if (GetFileStamp(fn.fullPath.c_str(), &fs)) g_AnalysisStamps[fn.fullPath] = fs;
                             AclRestore acl; // v1.3: ACL 兜底
                             HANDLE hFile = OpenFileExAcl(fn.fullPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0, &acl);
                             if (hFile != INVALID_HANDLE_VALUE) {
@@ -1487,8 +1949,9 @@ unsigned __stdcall AnalyzeDirectoryThread(void* pArguments) {
                         }
 
                         // 统计：本组算 1 个重复组，组内文件计入重复文件数；分配交替底色
+                        int rowParity = (int)(g_StatGroupCount & 1);
                         EnterCriticalSection(&g_csParity);
-                        g_GroupParity[hit->first] = (int)(g_StatGroupCount & 1);
+                        g_GroupParity[hit->first] = rowParity;
                         LeaveCriticalSection(&g_csParity);
                         g_StatGroupCount++;
                         g_StatDupFileCount += hit->second.size();
@@ -1503,7 +1966,7 @@ unsigned __stdcall AnalyzeDirectoryThread(void* pArguments) {
                             wchar_t hlFlag[8] = L"0";
                             if (linksOf[k] > 1) wcscpy(hlFlag, L"1"); // v1.3: 复用上面记录的链接数，不再重开文件
 
-                            AddListItem(g_hHardlinkList, fn.fullPath.c_str(), status, szSaved, hit->first.c_str(), hlFlag, fn.attr, fn.fullPath.c_str());
+                            AddListItem(g_hHardlinkList, fn.fullPath.c_str(), status, szSaved, hit->first.c_str(), hlFlag, fn.attr, fn.fullPath.c_str(), savedSpace, rowParity);
                         }
                     }
                 }
@@ -1516,7 +1979,10 @@ unsigned __stdcall AnalyzeDirectoryThread(void* pArguments) {
     g_CurrentSortList = g_hHardlinkList;
     g_CurrentSortColumn = g_SortColRight;
     g_CurrentSortAsc = g_SortAscRight;
-    SendMessage(g_hHardlinkList, LVM_SORTITEMSEX, (WPARAM)g_hHardlinkList, (LPARAM)CompareFuncEx);
+    SortContext sc = { g_hHardlinkList, g_SortColRight, g_SortAscRight };
+    SendMessage(g_hHardlinkList, LVM_SORTITEMS, (WPARAM)&sc, (LPARAM)CompareFuncEx);
+    SendMessage(g_hHardlinkList, WM_SETREDRAW, TRUE, 0);
+    RedrawWindow(g_hHardlinkList, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
     PostMessage(g_hMainWnd, WM_USER_ANALYZE_DONE, (WPARAM)totalHardlinksToCreate, (LPARAM)g_bCancelAnalysis);
     return 0;
 }
@@ -1663,6 +2129,10 @@ void SyncFromHardlinkMap(HWND hwnd) {
         return;
     }
 
+    wchar_t ask[512];
+    swprintf(ask, _countof(ask), TR(S_MSG_SYNC_ASK), groups.size());
+    if (MessageBox(hwnd, ask, TR(S_T_SYNC), MB_YESNO | MB_ICONWARNING) != IDYES) return;
+
     size_t relinked = 0, copied = 0, already = 0, failed = 0, groupsSeen = 0;
     for (size_t g = 0; g < groups.size(); ++g) {
         std::vector<std::wstring> present;
@@ -1688,8 +2158,9 @@ void SyncFromHardlinkMap(HWND hwnd) {
             if (SameFileIdentity(master.c_str(), target.c_str())) { already++; continue; }
             if (IsProtectedPath(target.c_str()) || IsProtectedPath(master.c_str())) { failed++; continue; }
 
-            std::wstring backup = target + L".hlbak";
-            if (!MoveFileExW(target.c_str(), backup.c_str(), MOVEFILE_REPLACE_EXISTING)) { failed++; continue; }
+            std::wstring backup = MakeBackupPath(target);
+            if (backup.empty()) { failed++; continue; }
+            if (!MoveFileExW(target.c_str(), backup.c_str(), 0)) { failed++; continue; }
 
             bool linked = SameVolume(master.c_str(), target.c_str()) &&
                           CreateHardLinkW(target.c_str(), master.c_str(), NULL) != FALSE;
@@ -1747,11 +2218,24 @@ unsigned __stdcall CreateHardlinksThread(void* pArguments) {
             std::vector<std::wstring> linkedMembers; // v1.7
             linkedMembers.push_back(master);
 
+            if (IsProtectedPath(master.c_str())) {
+                failCount += paths.size() - 1;
+                continue;
+            }
+
+            std::wstring masterHash;
+            if (!FileStampMatches(master) ||
+                !CalculateFileSHA256(master.c_str(), masterHash) ||
+                masterHash != it->first) {
+                failCount += paths.size() - 1;
+                continue;
+            }
+
             for (size_t i = 1; i < paths.size(); ++i) {
                 if (g_bCancelAnalysis) break;
                 std::wstring target = paths[i];
 
-                if (IsProtectedPath(target.c_str()) || IsProtectedPath(master.c_str())) {
+                if (IsProtectedPath(target.c_str())) {
                     failCount++;
                     continue;
                 }
@@ -1760,7 +2244,18 @@ unsigned __stdcall CreateHardlinksThread(void* pArguments) {
                     continue;
                 }
 
-                std::wstring targetBak = target + L".hlbak";
+                std::wstring targetHash;
+                if (!FileStampMatches(target) ||
+                    !CalculateFileSHA256(target.c_str(), targetHash) ||
+                    targetHash != it->first ||
+                    !FileStampMatches(master) ||
+                    !FileStampMatches(target)) {
+                    failCount++;
+                    continue;
+                }
+
+                std::wstring targetBak = MakeBackupPath(target);
+                if (targetBak.empty()) { failCount++; continue; }
                 BOOL moved = MoveFile(target.c_str(), targetBak.c_str());
                 AclRestore stF, stD; // v1.3: ACL 兜底——文件本身不行再接管父目录
                 BOOL grantedFile = FALSE, grantedDir = FALSE;
@@ -1789,10 +2284,11 @@ unsigned __stdcall CreateHardlinksThread(void* pArguments) {
                 else linked = CreateHardLink(target.c_str(), master.c_str(), NULL);
 
                 if (linked) {
-                    DeleteFile(targetBak.c_str());
-                    successCount++;
+                    if (DeleteFile(targetBak.c_str())) successCount++;
+                    else failCount++; // 链接已建，但备份未删，仍占空间
                     if (!g_bSlinkMode) linkedMembers.push_back(target); // v1.7：只记录真正同内容的路径
-                    // 原文件数据已被删除，接手过状态的副本仍原样保留（下次创建时重新评估）
+                    AclFreeRestore(&stF);
+                    AclRestoreAccess(&stD);
                 }
                 else {
                     MoveFile(targetBak.c_str(), target.c_str());
@@ -1805,14 +2301,16 @@ unsigned __stdcall CreateHardlinksThread(void* pArguments) {
         }
     }
 
+    g_bCreateCancelled = g_bCancelAnalysis;
     // v1.7：硬链接建立成功后自动导出映射表，后续更新可直接按表同步
-    if (!g_bSlinkMode && !linkedGroups.empty()) {
+    if (!g_bCreateCancelled && !g_bSlinkMode && !linkedGroups.empty()) {
         wchar_t name[128];
         SYSTEMTIME st; GetLocalTime(&st);
         swprintf(name, _countof(name), L"ElegantHLK-map-%04d%02d%02d-%02d%02d%02d.hlkm",
                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
         wchar_t mapPath[2048] = { 0 };
-        PathCombineW(mapPath, g_CurrentPath, name);
+        const wchar_t* baseDir = g_TargetDirs.empty() ? g_CurrentPath : g_TargetDirs[0].c_str();
+        PathCombineW(mapPath, baseDir, name);
         if (WriteHardlinkMap(linkedGroups, mapPath)) lstrcpyn(g_szLastMapPath, mapPath, _countof(g_szLastMapPath));
     }
 
@@ -1847,7 +2345,7 @@ static void EnableAclPrivileges() {
 // 接管所有权并追加 Administrators 完全控制 ACE；原安全描述符备份进 st 供还原
 static BOOL AclGrantAccess(const wchar_t* path, BOOL isDir, AclRestore* st) {
     memset(st, 0, sizeof(AclRestore));
-    lstrcpyn(st->path, path, (int)sizeof(st->path));
+    lstrcpyn(st->path, path, _countof(st->path));
     EnableAclPrivileges();
     DWORD r = GetNamedSecurityInfo(st->path, SE_FILE_OBJECT,
         OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
@@ -1857,8 +2355,10 @@ static BOOL AclGrantAccess(const wchar_t* path, BOOL isDir, AclRestore* st) {
     SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
     PSID adminSid = NULL;
     if (!AllocateAndInitializeSid(&ntAuth, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS,
-                                  0, 0, 0, 0, 0, 0, &adminSid))
+                                  0, 0, 0, 0, 0, 0, &adminSid)) {
+        if (st->sd) { LocalFree(st->sd); st->sd = NULL; }
         return FALSE;
+    }
 
     BOOL ok = (SetNamedSecurityInfo(st->path, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
                                      adminSid, NULL, NULL, NULL) == ERROR_SUCCESS);
@@ -1884,6 +2384,9 @@ static BOOL AclGrantAccess(const wchar_t* path, BOOL isDir, AclRestore* st) {
         InterlockedIncrement(&g_nAclFixed);
     }
     else if (st->sd) {
+        SetNamedSecurityInfo(st->path, SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            st->owner, st->group, st->dacl, st->sacl);
         LocalFree(st->sd);
         st->sd = NULL;
     }
@@ -1905,13 +2408,20 @@ static void AclRestoreAccess(AclRestore* st) {
     if (st->sd) { LocalFree(st->sd); st->sd = NULL; }
 }
 
+static void AclFreeRestore(AclRestore* st) {
+    st->active = FALSE;
+    if (st->sd) { LocalFree(st->sd); st->sd = NULL; }
+}
+
 // 普通方式打开失败时走接管兜底；成功后调用方必须在 CloseHandle 后 AclRestoreAccess
 static HANDLE OpenFileExAcl(const wchar_t* path, DWORD access, DWORD share, DWORD flags, AclRestore* st) {
     memset(st, 0, sizeof(AclRestore));
     HANDLE h = CreateFile(path, access, share, NULL, OPEN_EXISTING, flags, NULL);
     if (h != INVALID_HANDLE_VALUE) return h;
+    DWORD openErr = GetLastError();
     DWORD attr = GetFileAttributes(path);
     if (attr == INVALID_FILE_ATTRIBUTES) return INVALID_HANDLE_VALUE;
+    if (openErr != ERROR_ACCESS_DENIED) return INVALID_HANDLE_VALUE;
     if (!AclGrantAccess(path, (attr & FILE_ATTRIBUTE_DIRECTORY) != 0, st)) return INVALID_HANDLE_VALUE;
     h = CreateFile(path, access, share, NULL, OPEN_EXISTING, flags, NULL);
     if (h == INVALID_HANDLE_VALUE) AclRestoreAccess(st);
@@ -1951,7 +2461,10 @@ BOOL IsProtectedPath(const wchar_t* path) {
 }
 
 BOOL BreakHardlink(const wchar_t* filepath) {
-    wchar_t tempPath[2048]; swprintf(tempPath, _countof(tempPath), L"%s.tmp_hl_bak", filepath);
+    wchar_t tempPath[2048];
+    size_t pathLen = wcslen(filepath);
+    if (pathLen + 12 >= _countof(tempPath)) return FALSE;
+    swprintf(tempPath, _countof(tempPath), L"%s.tmp_hl_bak", filepath);
     AclRestore st; // v1.3: ACL 兜底
     memset(&st, 0, sizeof(st));
     BOOL granted = FALSE;
@@ -1967,7 +2480,9 @@ BOOL BreakHardlink(const wchar_t* filepath) {
         AclRestoreAccess(&st);
         return FALSE;
     }
-    return MoveFile(tempPath, filepath); // 原对象已删，接管状态随对象消失，不还原
+    if (MoveFile(tempPath, filepath)) { AclFreeRestore(&st); return TRUE; }
+    if (CopyFile(tempPath, filepath, FALSE)) { DeleteFile(tempPath); AclFreeRestore(&st); return TRUE; }
+    return FALSE; // 原对象已删，接管状态随对象消失，不还原
 }
 
 void CopyToClipboard(HWND hwnd, const wchar_t* text) {
@@ -2093,33 +2608,69 @@ void ExportHardlinkList(HWND hwnd) {
     }
 }
 
-void AddListItem(HWND hList, const wchar_t* col0, const wchar_t* col1, const wchar_t* col2, const wchar_t* col3, const wchar_t* col4, DWORD dwAttributes, const wchar_t* overridePath) {
+void AddListItem(HWND hList, const wchar_t* col0, const wchar_t* col1, const wchar_t* col2, const wchar_t* col3, const wchar_t* col4, DWORD dwAttributes, const wchar_t* overridePath, LONGLONG sortSize, int parity) {
     SHFILEINFO sfi = { 0 }; wchar_t targetPath[2048];
     if (overridePath) lstrcpy(targetPath, overridePath);
-    else GetSafeFullPath(g_CurrentPath, col0, targetPath, 2048);
+    else GetSafeFullPath(g_CurrentPath, col0 ? col0 : L"", targetPath, 2048);
 
     SHGetFileInfo((LPCWSTR)targetPath, dwAttributes, &sfi, sizeof(SHFILEINFO), SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES);
 
+    RowData* rd = new RowData;
+    rd->col[0] = (overridePath && wcslen(overridePath) > 0) ? overridePath : (col0 ? col0 : L"");
+    rd->col[1] = col1 ? col1 : L"";
+    rd->col[2] = col2 ? col2 : L"";
+    rd->col[3] = col3 ? col3 : L"";
+    rd->col[4] = col4 ? col4 : L"";
+    rd->attr = dwAttributes;
+    rd->size = 0;
+    rd->parity = 0;
+    if (sortSize >= 0) {
+        rd->size = sortSize;
+    }
+    else if (hList == g_hFileList) {
+        rd->size = ParseSize(rd->col[1].c_str());
+    }
+    else if (hList == g_hHardlinkList) {
+        rd->size = ParseSize(rd->col[2].c_str());
+    }
+    if (parity >= 0) {
+        rd->parity = parity;
+    }
+    else if (hList == g_hHardlinkList) {
+        EnterCriticalSection(&g_csParity);
+        std::map<std::wstring, int>::iterator git = g_GroupParity.find(rd->col[3]);
+        if (git != g_GroupParity.end()) rd->parity = git->second;
+        LeaveCriticalSection(&g_csParity);
+    }
+
     LVITEM lvi = { 0 }; lvi.mask = LVIF_TEXT | LVIF_IMAGE | LVIF_PARAM;
     lvi.iItem = (int)SendMessage(hList, LVM_GETITEMCOUNT, 0, 0);
-    lvi.pszText = overridePath ? (LPWSTR)overridePath : (LPWSTR)col0;
+    lvi.pszText = (LPWSTR)rd->col[0].c_str();
     lvi.iImage = sfi.iIcon;
-    lvi.lParam = (LPARAM)dwAttributes;
+    lvi.lParam = (LPARAM)rd;
     int idx = (int)SendMessage(hList, LVM_INSERTITEM, 0, (LPARAM)&lvi);
+    if (idx < 0) { delete rd; return; }
+    if (hList == g_hFileList) g_LeftRows.push_back(rd);
+    else if (hList == g_hHardlinkList) g_RightRows.push_back(rd);
 
-    if (col1) { LVITEM lviSub = { 0 }; lviSub.mask = LVIF_TEXT; lviSub.iItem = idx; lviSub.iSubItem = 1; lviSub.pszText = (LPWSTR)col1; SendMessage(hList, LVM_SETITEMTEXT, idx, (LPARAM)&lviSub); }
-    if (col2) { LVITEM lviSub = { 0 }; lviSub.mask = LVIF_TEXT; lviSub.iItem = idx; lviSub.iSubItem = 2; lviSub.pszText = (LPWSTR)col2; SendMessage(hList, LVM_SETITEMTEXT, idx, (LPARAM)&lviSub); }
-    if (col3) { LVITEM lviSub = { 0 }; lviSub.mask = LVIF_TEXT; lviSub.iItem = idx; lviSub.iSubItem = 3; lviSub.pszText = (LPWSTR)col3; SendMessage(hList, LVM_SETITEMTEXT, idx, (LPARAM)&lviSub); }
-    if (col4) { LVITEM lviSub = { 0 }; lviSub.mask = LVIF_TEXT; lviSub.iItem = idx; lviSub.iSubItem = 4; lviSub.pszText = (LPWSTR)col4; SendMessage(hList, LVM_SETITEMTEXT, idx, (LPARAM)&lviSub); }
+    for (int c = 1; c <= 4; c++) {
+        if (rd->col[c].empty()) continue;
+        LVITEM lviSub = { 0 }; lviSub.mask = LVIF_TEXT; lviSub.iItem = idx; lviSub.iSubItem = c;
+        lviSub.pszText = (LPWSTR)rd->col[c].c_str();
+        SendMessage(hList, LVM_SETITEMTEXT, idx, (LPARAM)&lviSub);
+    }
 }
 
 HFONT GetAppFont() { // v1.2：字体单例；v1.5：字号可在设置中调整，变化时重建
     static HFONT s_hFont = NULL;
     static int s_pt = 0;
-    if (!s_hFont || s_pt != g_FontPt) {
-        if (s_hFont) DeleteObject(s_hFont);
+    static int s_dpi = 0;
+    if (!s_hFont || s_pt != g_FontPt || s_dpi != g_DPI) {
+        HFONT old = s_hFont;
         s_hFont = CreateFontW(-DPIScale(g_FontPt), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, VARIABLE_PITCH | FF_SWISS, L"Microsoft YaHei");
         s_pt = g_FontPt;
+        s_dpi = g_DPI;
+        if (old) DeleteObject(old);
     }
     return s_hFont;
 }
@@ -2173,7 +2724,9 @@ void ShowFileContextMenu(HWND hwnd, POINT pt, BOOL isHardlinkList) {
     if (isHardlinkList) AppendThemedItem(hMenu, IDM_CREATE_HLINK_CTX, (LPCWSTR)TR(S_CTX_CREATEHL));
     AppendThemedItem(hMenu, 0, NULL);
     AppendThemedItem(hMenu, IDM_DELETE, (LPCWSTR)TR(S_CTX_DELETE));
+    SetForegroundWindow(hwnd);
     TrackPopupMenu(hMenu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
+    PostMessage(hwnd, WM_NULL, 0, 0);
     DestroyMenu(hMenu);
 }
 
@@ -2210,6 +2763,27 @@ void LoadSettings() {
     g_SplitPermille = (int)RegGetDword(L"SplitPos", 500);
     if (g_SplitPermille < 200) g_SplitPermille = 200;
     if (g_SplitPermille > 800) g_SplitPermille = 800;
+
+    g_WinX = (int)RegGetDword(L"WinX", (DWORD)CW_USEDEFAULT);
+    g_WinY = (int)RegGetDword(L"WinY", (DWORD)CW_USEDEFAULT);
+    g_WinW = (int)RegGetDword(L"WinW", 0);
+    g_WinH = (int)RegGetDword(L"WinH", 0);
+    g_WinShow = (int)RegGetDword(L"WinShow", SW_SHOWNORMAL);
+    if (g_WinShow == SW_SHOWMINIMIZED) g_WinShow = SW_SHOWNORMAL;
+    if (g_WinW >= 400 && g_WinH >= 300) {
+        RECT rc = { g_WinX, g_WinY, g_WinX + g_WinW, g_WinY + g_WinH };
+        g_bHavePlacement = (MonitorFromRect(&rc, MONITOR_DEFAULTTONULL) != NULL);
+    }
+}
+
+void SaveWindowPlacement(HWND hwnd) {
+    WINDOWPLACEMENT wp = { sizeof(WINDOWPLACEMENT) };
+    if (!GetWindowPlacement(hwnd, &wp)) return;
+    RegSetDword(L"WinX", (DWORD)wp.rcNormalPosition.left);
+    RegSetDword(L"WinY", (DWORD)wp.rcNormalPosition.top);
+    RegSetDword(L"WinW", (DWORD)(wp.rcNormalPosition.right - wp.rcNormalPosition.left));
+    RegSetDword(L"WinH", (DWORD)(wp.rcNormalPosition.bottom - wp.rcNormalPosition.top));
+    RegSetDword(L"WinShow", (DWORD)wp.showCmd);
 }
 
 // 解析当前生效语言：手动优先；自动模式下非中文系统一律英文
@@ -2243,6 +2817,7 @@ void ApplyLanguageToUI() {
     SetWindowText(g_hBtnSettings, TR(S_BTN_SETTINGS));
     SetWindowText(g_hBtnSyncMap, TR(S_BTN_SYNC_MAP));
     SetWindowText(g_hBtnAbout, TR(S_BTN_ABOUT));
+    SetWindowText(g_hChkSlink, TR(S_CHK_SLINK));
     if (!g_bScanning) { // 任务进行中保持「停止」语义，避免状态错乱
         SetWindowText(g_hBtnRefresh, TR(S_BTN_REFRESH));
         SetWindowText(g_hBtnAnalyze, TR(S_BTN_ANALYZE));
@@ -2296,37 +2871,63 @@ static void SetCtrlTheme(HWND h, const wchar_t* darkName) {
 void ApplyTheme() {
     BOOL dark = (g_ThemeMode == 2) || (g_ThemeMode == 0 && SystemDarkModeEnabled());
     g_bDark = dark;
-    if (g_hbrBg) { DeleteObject(g_hbrBg); g_hbrBg = NULL; }
-    if (g_hbrEdit) { DeleteObject(g_hbrEdit); g_hbrEdit = NULL; }
-    g_hbrBg = CreateSolidBrush(dark ? RGB(32, 32, 32) : RGB(255, 255, 255));
-    g_hbrEdit = CreateSolidBrush(dark ? RGB(45, 45, 45) : RGB(255, 255, 255));
-    if (!g_hMainWnd) return; // WinMain 早期调用只为建笔刷
 
-    SetClassLongPtr(g_hMainWnd, GCLP_HBRBACKGROUND, (LONG_PTR)g_hbrBg);
+    HBRUSH oldBg = g_hbrBg;
+    HBRUSH oldEdit = g_hbrEdit;
+    HBRUSH newBg = CreateSolidBrush(dark ? RGB(32, 32, 32) : RGB(255, 255, 255));
+    HBRUSH newEdit = CreateSolidBrush(dark ? RGB(45, 45, 45) : RGB(255, 255, 255));
+    if (newBg) {
+        g_hbrBg = newBg;
+        if (g_hMainWnd) SetClassLongPtr(g_hMainWnd, GCLP_HBRBACKGROUND, (LONG_PTR)g_hbrBg);
+        if (oldBg) DeleteObject(oldBg);
+    }
+    if (newEdit) { g_hbrEdit = newEdit; if (oldEdit) DeleteObject(oldEdit); }
+    if (!g_hMainWnd) return;
 
-    // Win10 1903+ 暗色标题栏（dwmapi 运行时探测，XP/老系统自动跳过）
     HMODULE hDwm = LoadLibraryW(L"dwmapi.dll");
     if (hDwm) {
         typedef HRESULT(WINAPI* DSWA)(HWND, DWORD, LPCVOID, DWORD);
         DSWA pDswa = (DSWA)GetProcAddress(hDwm, "DwmSetWindowAttribute");
-        if (pDswa) { BOOL d = dark; pDswa(g_hMainWnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &d, sizeof(d)); }
+        if (pDswa) {
+            BOOL d = dark;
+            HRESULT hr = pDswa(g_hMainWnd, 20, &d, sizeof(d));
+            if (FAILED(hr)) pDswa(g_hMainWnd, 19, &d, sizeof(d));
+        }
         FreeLibrary(hDwm);
     }
+    SetWindowPos(g_hMainWnd, NULL, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 
-    // 列表/表头/下拉框交给系统暗色主题（Win10 1809+ 生效）
     SetCtrlTheme(g_hFileList, L"DarkMode_Explorer");
     SetCtrlTheme(g_hHardlinkList, L"DarkMode_Explorer");
-    SetCtrlTheme(ListView_GetHeader(g_hFileList), L"DarkMode_ItemsView");
-    SetCtrlTheme(ListView_GetHeader(g_hHardlinkList), L"DarkMode_ItemsView");
-    SetCtrlTheme(g_hComboDisk, L"DarkMode_CFD");
-    SetCtrlTheme(g_hComboFilter, L"DarkMode_CFD");
+    HWND hdrL = ListView_GetHeader(g_hFileList);
+    HWND hdrR = ListView_GetHeader(g_hHardlinkList);
+    if (dark) {
+        if (hdrL) SetWindowTheme(hdrL, L"", L"");
+        if (hdrR) SetWindowTheme(hdrR, L"", L"");
+    }
+    else {
+        if (hdrL) SetWindowTheme(hdrL, NULL, NULL);
+        if (hdrR) SetWindowTheme(hdrR, NULL, NULL);
+    }
+    HWND classicCtrls[] = {
+        g_hComboDisk, g_hComboFilter, g_hEditAddress, g_hEditInc,
+        g_hEditExc, g_hEditSizeMin, g_hEditSizeMax, g_hChkSlink
+    };
+    for (int i = 0; i < (int)(sizeof(classicCtrls) / sizeof(classicCtrls[0])); i++) {
+        if (!classicCtrls[i]) continue;
+        if (dark) SetWindowTheme(classicCtrls[i], L"", L"");
+        else SetWindowTheme(classicCtrls[i], NULL, NULL);
+    }
 
     if (dark) {
-        SetWindowTheme(g_hProgressBar, L"", L""); // 关主题后颜色消息才生效
+        SetWindowTheme(g_hProgressBar, L"", L"");
         SendMessage(g_hProgressBar, PBM_SETBKCOLOR, 0, RGB(45, 45, 45));
         SendMessage(g_hProgressBar, PBM_SETBARCOLOR, 0, RGB(6, 176, 37));
     } else {
         SetWindowTheme(g_hProgressBar, NULL, NULL);
+        SendMessage(g_hProgressBar, PBM_SETBKCOLOR, 0, (LPARAM)0xFF000000);
+        SendMessage(g_hProgressBar, PBM_SETBARCOLOR, 0, (LPARAM)0xFF000000);
     }
 
     COLORREF lb = dark ? RGB(38, 38, 38) : RGB(255, 255, 255);
@@ -2339,6 +2940,37 @@ void ApplyTheme() {
     }
 
     RedrawWindow(g_hMainWnd, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE | RDW_FRAME | RDW_UPDATENOW);
+}
+
+void DrawThemedComboItem(LPDRAWITEMSTRUCT dis) {
+    wchar_t text[512] = { 0 };
+    if (dis->itemID != (UINT)-1)
+        SendMessage(dis->hwndItem, CB_GETLBTEXT, dis->itemID, (LPARAM)text);
+    if (!text[0]) GetWindowText(dis->hwndItem, text, _countof(text));
+
+    HDC hdc = dis->hDC;
+    RECT rc = dis->rcItem;
+    BOOL selected = (dis->itemState & ODS_SELECTED) != 0;
+    BOOL disabled = (dis->itemState & ODS_DISABLED) != 0;
+    BOOL closed = (dis->itemState & ODS_COMBOBOXEDIT) != 0;
+    COLORREF bg = g_bDark ? (closed ? RGB(45, 45, 45) : (selected ? RGB(62, 76, 92) : RGB(38, 38, 38)))
+                          : (selected ? RGB(0, 120, 215) : RGB(255, 255, 255));
+    COLORREF fg = g_bDark ? RGB(235, 235, 235) : (selected ? RGB(255, 255, 255) : RGB(0, 0, 0));
+    if (disabled) fg = RGB(128, 128, 128);
+
+    HBRUSH hbr = CreateSolidBrush(bg);
+    FillRect(hdc, &rc, hbr);
+    DeleteObject(hbr);
+
+    HFONT oldF = (HFONT)SelectObject(hdc, GetAppFont());
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, fg);
+    RECT trc = rc;
+    trc.left += DPIScale(4);
+    trc.right -= DPIScale(4);
+    DrawText(hdc, text, -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    if (!closed && (dis->itemState & ODS_FOCUS)) DrawFocusRect(hdc, &rc);
+    SelectObject(hdc, oldF);
 }
 
 // v1.2 自绘按钮（浅色仿原生、深色暗底），分组框同走此路
@@ -2355,10 +2987,43 @@ void DrawThemedButton(LPDRAWITEMSTRUCT dis) {
     COLORREF clrText = g_bDark ? RGB(235, 235, 235) : RGB(0, 0, 0);
     HFONT oldF = (HFONT)SelectObject(hdc, GetAppFont());
 
-    if ((style & BS_TYPEMASK) == BS_GROUPBOX) {
+    if (hBtn == g_hChkSlink) {
+        HBRUSH bg = CreateSolidBrush(clrBg);
+        FillRect(hdc, &rc, bg);
+        DeleteObject(bg);
+        int box = DPIScale(14);
+        int top = rc.top + (rc.bottom - rc.top - box) / 2;
+        RECT brc = { rc.left + DPIScale(1), top, rc.left + DPIScale(1) + box, top + box };
+        HBRUSH boxBg = CreateSolidBrush(g_bDark ? RGB(48, 48, 48) : RGB(255, 255, 255));
+        FillRect(hdc, &brc, boxBg);
+        DeleteObject(boxBg);
+        HBRUSH border = CreateSolidBrush(g_bDark ? RGB(140, 140, 140) : RGB(150, 150, 150));
+        FrameRect(hdc, &brc, border);
+        DeleteObject(border);
+        if (g_bSlinkMode) {
+            HPEN pen = CreatePen(PS_SOLID, DPIScale(2), g_bDark ? RGB(120, 180, 255) : RGB(0, 100, 190));
+            HPEN oldPen = (HPEN)SelectObject(hdc, pen);
+            MoveToEx(hdc, brc.left + DPIScale(3), top + DPIScale(7), NULL);
+            LineTo(hdc, brc.left + DPIScale(6), top + DPIScale(10));
+            LineTo(hdc, brc.right - DPIScale(3), top + DPIScale(4));
+            SelectObject(hdc, oldPen);
+            DeleteObject(pen);
+        }
+        RECT trc = rc;
+        trc.left = brc.right + DPIScale(6);
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, disabled ? RGB(128, 128, 128) : clrText);
+        DrawText(hdc, text, -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        SelectObject(hdc, oldF);
+        return;
+    }
+
+    if (hBtn == g_hGroupFilter || (style & BS_TYPEMASK) == BS_GROUPBOX) {
+        HBRUSH bg = CreateSolidBrush(clrBg);
+        FillRect(hdc, &rc, bg); DeleteObject(bg);
         SIZE sz = { 0 }; GetTextExtentPoint32(hdc, text, (int)wcslen(text), &sz);
         int top = rc.top + sz.cy / 2;
-        HPEN hpen = CreatePen(PS_SOLID, 1, g_bDark ? RGB(90, 90, 90) : RGB(208, 208, 208));
+        HPEN hpen = CreatePen(PS_SOLID, 1, g_bDark ? RGB(90, 90, 90) : RGB(205, 205, 205));
         HPEN oldP = (HPEN)SelectObject(hdc, hpen);
         HBRUSH oldB = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
         Rectangle(hdc, rc.left + 1, top, rc.right - 1, rc.bottom - 1);
@@ -2375,9 +3040,10 @@ void DrawThemedButton(LPDRAWITEMSTRUCT dis) {
         return;
     }
 
-    COLORREF face = g_bDark ? (pressed ? RGB(85, 85, 85) : RGB(58, 58, 58))
-                            : (pressed ? RGB(218, 228, 240) : RGB(245, 245, 245));
-    COLORREF border = g_bDark ? RGB(110, 110, 110) : RGB(172, 172, 172);
+    BOOL hot = (hBtn == g_hHotButton) && !pressed;
+    COLORREF face = g_bDark ? (pressed ? RGB(85, 85, 85) : (hot ? RGB(70, 70, 70) : RGB(58, 58, 58)))
+                            : (pressed ? RGB(232, 238, 246) : (hot ? RGB(242, 246, 250) : RGB(250, 250, 250)));
+    COLORREF border = g_bDark ? RGB(110, 110, 110) : (hot ? RGB(160, 180, 205) : RGB(205, 205, 205));
     HBRUSH hbr = CreateSolidBrush(face);
     FillRect(hdc, &rc, hbr); DeleteObject(hbr);
     HPEN hpen = CreatePen(PS_SOLID, 1, border);
@@ -2391,7 +3057,7 @@ void DrawThemedButton(LPDRAWITEMSTRUCT dis) {
     }
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, disabled ? RGB(128, 128, 128) : clrText);
-    DrawText(hdc, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    DrawText(hdc, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     SelectObject(hdc, oldF);
 }
 
@@ -2497,7 +3163,7 @@ void DoDeleteDuplicates(HWND hwnd) {
 
 void CreateControls(HWND hwnd) {
     g_hTxtDisk = CreateWindowEx(0, L"STATIC", TR(S_DISK), WS_VISIBLE | WS_CHILD, DPIScale(10), DPIScale(15), DPIScale(40), DPIScale(20), hwnd, NULL, g_hInst, NULL);
-    g_hComboDisk = CreateWindowEx(0, WC_COMBOBOX, L"", WS_VISIBLE | WS_CHILD | CBS_DROPDOWNLIST, DPIScale(50), DPIScale(12), DPIScale(160), DPIScale(200), hwnd, (HMENU)(INT_PTR)ID_COMBO_DISK, g_hInst, NULL);
+    g_hComboDisk = CreateWindowEx(0, WC_COMBOBOX, L"", WS_VISIBLE | WS_CHILD | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, DPIScale(50), DPIScale(12), DPIScale(160), DPIScale(200), hwnd, (HMENU)(INT_PTR)ID_COMBO_DISK, g_hInst, NULL);
 
     wchar_t drives[256]; GetLogicalDriveStrings(256, drives); wchar_t* drive = drives;
     while (*drive) {
@@ -2512,7 +3178,7 @@ void CreateControls(HWND hwnd) {
     g_hEditAddress = CreateWindowEx(WS_EX_CLIENTEDGE, L"EDIT", g_CurrentPath, WS_VISIBLE | WS_CHILD | ES_AUTOHSCROLL, DPIScale(260), DPIScale(12), DPIScale(360), DPIScale(24), hwnd, (HMENU)(INT_PTR)ID_EDIT_ADDRESS, g_hInst, NULL);
 
     g_hTxtFilter = CreateWindowEx(0, L"STATIC", TR(S_TYPE), WS_VISIBLE | WS_CHILD, DPIScale(630), DPIScale(15), DPIScale(40), DPIScale(20), hwnd, NULL, g_hInst, NULL);
-    g_hComboFilter = CreateWindowEx(0, WC_COMBOBOX, L"", WS_VISIBLE | WS_CHILD | CBS_DROPDOWNLIST, DPIScale(670), DPIScale(12), DPIScale(300), DPIScale(400), hwnd, (HMENU)(INT_PTR)ID_COMBO_FILTER, g_hInst, NULL);
+    g_hComboFilter = CreateWindowEx(0, WC_COMBOBOX, L"", WS_VISIBLE | WS_CHILD | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, DPIScale(670), DPIScale(12), DPIScale(300), DPIScale(400), hwnd, (HMENU)(INT_PTR)ID_COMBO_FILTER, g_hInst, NULL);
 
     SendMessage(g_hComboFilter, CB_ADDSTRING, 0, (LPARAM)TR(S_FLT_CUSTOM));
     SendMessage(g_hComboFilter, CB_ADDSTRING, 0, (LPARAM)TR(S_FLT_VIDEO));
@@ -2524,7 +3190,7 @@ void CreateControls(HWND hwnd) {
     SendMessage(g_hComboFilter, CB_ADDSTRING, 0, (LPARAM)TR(S_FLT_DOC));
     SendMessage(g_hComboFilter, CB_SETCURSEL, 0, 0);
 
-    g_hGroupFilter = CreateWindowEx(0, L"BUTTON", TR(S_GROUP_FILTER), WS_VISIBLE | WS_CHILD | BS_GROUPBOX | BS_OWNERDRAW, DPIScale(10), DPIScale(42), DPIScale(960), DPIScale(60), hwnd, NULL, g_hInst, NULL);
+    g_hGroupFilter = CreateWindowEx(0, L"BUTTON", TR(S_GROUP_FILTER), WS_VISIBLE | WS_CHILD | BS_OWNERDRAW, DPIScale(10), DPIScale(42), DPIScale(960), DPIScale(60), hwnd, NULL, g_hInst, NULL);
     g_hTxtInc = CreateWindowEx(0, L"STATIC", TR(S_INC_REGEX), WS_VISIBLE | WS_CHILD, DPIScale(20), DPIScale(65), DPIScale(80), DPIScale(20), hwnd, NULL, g_hInst, NULL);
     g_hEditInc = CreateWindowEx(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_VISIBLE | WS_CHILD | ES_AUTOHSCROLL, DPIScale(100), DPIScale(62), DPIScale(150), DPIScale(24), hwnd, (HMENU)(INT_PTR)ID_EDIT_INC_REGEX, g_hInst, NULL);
     g_hTxtExc = CreateWindowEx(0, L"STATIC", TR(S_EXC_REGEX), WS_VISIBLE | WS_CHILD, DPIScale(270), DPIScale(65), DPIScale(80), DPIScale(20), hwnd, NULL, g_hInst, NULL);
@@ -2547,7 +3213,7 @@ void CreateControls(HWND hwnd) {
     lvc.cx = DPIScale(80);  lvc.pszText = (LPWSTR)TR(S_COL_SIZE);       SendMessage(g_hFileList, LVM_INSERTCOLUMN, 1, (LPARAM)&lvc);
     lvc.cx = DPIScale(100); lvc.pszText = (LPWSTR)TR(S_COL_STATUS);       SendMessage(g_hFileList, LVM_INSERTCOLUMN, 2, (LPARAM)&lvc);
     lvc.cx = DPIScale(60);  lvc.pszText = (LPWSTR)TR(S_COL_HL);     SendMessage(g_hFileList, LVM_INSERTCOLUMN, 3, (LPARAM)&lvc);
-    SendMessage(g_hFileList, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_CHECKBOXES);
+    SendMessage(g_hFileList, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_CHECKBOXES | LVS_EX_DOUBLEBUFFER);
 
     g_hHardlinkList = CreateWindowEx(WS_EX_CLIENTEDGE, WC_LISTVIEW, L"", WS_VISIBLE | WS_CHILD | LVS_REPORT | LVS_SHOWSELALWAYS, DPIScale(440), DPIScale(140), DPIScale(530), DPIScale(420), hwnd, (HMENU)(INT_PTR)ID_LIST_HARDLINK, g_hInst, NULL);
     lvc.cx = DPIScale(170); lvc.pszText = (LPWSTR)TR(S_COL_DUP); SendMessage(g_hHardlinkList, LVM_INSERTCOLUMN, 0, (LPARAM)&lvc);
@@ -2555,30 +3221,34 @@ void CreateControls(HWND hwnd) {
     lvc.cx = DPIScale(90);  lvc.pszText = (LPWSTR)TR(S_COL_SIZESAVE); SendMessage(g_hHardlinkList, LVM_INSERTCOLUMN, 2, (LPARAM)&lvc);
     lvc.cx = DPIScale(140); lvc.pszText = (LPWSTR)L"SHA256"; SendMessage(g_hHardlinkList, LVM_INSERTCOLUMN, 3, (LPARAM)&lvc);
     lvc.cx = DPIScale(50);  lvc.pszText = (LPWSTR)TR(S_COL_HL); SendMessage(g_hHardlinkList, LVM_INSERTCOLUMN, 4, (LPARAM)&lvc);
-    SendMessage(g_hHardlinkList, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_CHECKBOXES);
+    SendMessage(g_hHardlinkList, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_CHECKBOXES | LVS_EX_DOUBLEBUFFER);
 
     SHFILEINFO sfi; HIMAGELIST hSysImageList = (HIMAGELIST)SHGetFileInfo((LPCWSTR)L"C:\\", 0, &sfi, sizeof(SHFILEINFO), SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
     SendMessage(g_hFileList, LVM_SETIMAGELIST, LVSIL_SMALL, (LPARAM)hSysImageList);
     SendMessage(g_hHardlinkList, LVM_SETIMAGELIST, LVSIL_SMALL, (LPARAM)hSysImageList);
+    HWND hdrL = ListView_GetHeader(g_hFileList);
+    HWND hdrR = ListView_GetHeader(g_hHardlinkList);
+    if (hdrL) SetWindowSubclass(hdrL, HeaderSubclassProc, 2, 0);
+    if (hdrR) SetWindowSubclass(hdrR, HeaderSubclassProc, 2, 0);
 
     // v1.2：删除重复项（不建硬链接直接删）+ 语言 / 主题切换按钮
-    g_hBtnSettings = CreateWindowExW(0, L"BUTTON", TR(S_BTN_SETTINGS), WS_VISIBLE | WS_CHILD | BS_OWNERDRAW, DPIScale(230), DPIScale(110), DPIScale(76), DPIScale(25), hwnd, (HMENU)(INT_PTR)ID_BTN_SETTINGS, g_hInst, NULL);
+    g_hBtnSettings = CreateWindowExW(0, L"BUTTON", TR(S_BTN_SETTINGS), WS_VISIBLE | WS_CHILD | BS_OWNERDRAW, DPIScale(870), DPIScale(625), DPIScale(100), DPIScale(35), hwnd, (HMENU)(INT_PTR)ID_BTN_SETTINGS, g_hInst, NULL);
 
-    // v1.3: 软连接模式开关（勾选后「一键创建」改为建软连接）
-    g_hChkSlink = CreateWindowEx(0, L"BUTTON", TR(S_CHK_SLINK), WS_VISIBLE | WS_CHILD | BS_AUTOCHECKBOX, DPIScale(720), DPIScale(583), DPIScale(130), DPIScale(30), hwnd, (HMENU)(INT_PTR)ID_CHK_SLINK, g_hInst, NULL);
+    g_hChkSlink = CreateWindowEx(0, L"BUTTON", TR(S_CHK_SLINK), WS_VISIBLE | WS_CHILD | BS_OWNERDRAW, DPIScale(10), DPIScale(598), DPIScale(130), DPIScale(28), hwnd, (HMENU)(INT_PTR)ID_CHK_SLINK, g_hInst, NULL);
 
     int btnY = 580;
-    g_hBtnRefresh = CreateWindowEx(0, L"BUTTON", TR(S_BTN_REFRESH), WS_VISIBLE | WS_CHILD | BS_OWNERDRAW, DPIScale(10), DPIScale(btnY), DPIScale(120), DPIScale(35), hwnd, (HMENU)(INT_PTR)ID_BTN_REFRESH, g_hInst, NULL);
-    g_hBtnAnalyze = CreateWindowEx(0, L"BUTTON", TR(S_BTN_ANALYZE), WS_VISIBLE | WS_CHILD | BS_OWNERDRAW, DPIScale(140), DPIScale(btnY), DPIScale(130), DPIScale(35), hwnd, (HMENU)(INT_PTR)ID_BTN_ANALYZE, g_hInst, NULL);
-    g_hBtnCreate = CreateWindowEx(0, L"BUTTON", TR(S_BTN_CREATE), WS_VISIBLE | WS_CHILD | BS_OWNERDRAW, DPIScale(280), DPIScale(btnY), DPIScale(140), DPIScale(35), hwnd, (HMENU)(INT_PTR)ID_BTN_CREATE_HLINK, g_hInst, NULL);
-    g_hBtnRestore = CreateWindowEx(0, L"BUTTON", TR(S_BTN_RESTORE), WS_VISIBLE | WS_CHILD | BS_OWNERDRAW, DPIScale(430), DPIScale(btnY), DPIScale(130), DPIScale(35), hwnd, (HMENU)(INT_PTR)ID_BTN_RESTORE_SLINK, g_hInst, NULL);
-    g_hBtnSyncMap = CreateWindowEx(0, L"BUTTON", TR(S_BTN_SYNC_MAP), WS_VISIBLE | WS_CHILD | BS_OWNERDRAW, DPIScale(570), DPIScale(btnY), DPIScale(140), DPIScale(35), hwnd, (HMENU)(INT_PTR)ID_BTN_SYNC_MAP, g_hInst, NULL); // v1.7
+    g_hBtnRefresh = CreateWindowEx(0, L"BUTTON", TR(S_BTN_REFRESH), WS_VISIBLE | WS_CHILD | BS_OWNERDRAW, DPIScale(10), DPIScale(btnY), DPIScale(110), DPIScale(35), hwnd, (HMENU)(INT_PTR)ID_BTN_REFRESH, g_hInst, NULL);
+    g_hBtnAnalyze = CreateWindowEx(0, L"BUTTON", TR(S_BTN_ANALYZE), WS_VISIBLE | WS_CHILD | BS_OWNERDRAW, DPIScale(128), DPIScale(btnY), DPIScale(120), DPIScale(35), hwnd, (HMENU)(INT_PTR)ID_BTN_ANALYZE, g_hInst, NULL);
+    g_hBtnCreate = CreateWindowEx(0, L"BUTTON", TR(S_BTN_CREATE), WS_VISIBLE | WS_CHILD | BS_OWNERDRAW, DPIScale(256), DPIScale(btnY), DPIScale(130), DPIScale(35), hwnd, (HMENU)(INT_PTR)ID_BTN_CREATE_HLINK, g_hInst, NULL);
+    g_hBtnRestore = CreateWindowEx(0, L"BUTTON", TR(S_BTN_RESTORE), WS_VISIBLE | WS_CHILD | BS_OWNERDRAW, DPIScale(394), DPIScale(btnY), DPIScale(120), DPIScale(35), hwnd, (HMENU)(INT_PTR)ID_BTN_RESTORE_SLINK, g_hInst, NULL);
+    g_hBtnDelDup = CreateWindowEx(0, L"BUTTON", TR(S_BTN_DELDUP), WS_VISIBLE | WS_CHILD | BS_OWNERDRAW, DPIScale(522), DPIScale(btnY), DPIScale(130), DPIScale(35), hwnd, (HMENU)(INT_PTR)ID_BTN_DELETE_DUPS, g_hInst, NULL);
+    g_hBtnSyncMap = CreateWindowEx(0, L"BUTTON", TR(S_BTN_SYNC_MAP), WS_VISIBLE | WS_CHILD | BS_OWNERDRAW, DPIScale(660), DPIScale(btnY), DPIScale(130), DPIScale(35), hwnd, (HMENU)(INT_PTR)ID_BTN_SYNC_MAP, g_hInst, NULL);
 
     int btnY2 = 625;
-    g_hTxtScanInfo = CreateWindowEx(0, L"STATIC", L"", WS_VISIBLE | WS_CHILD | SS_LEFT | SS_PATHELLIPSIS | SS_NOPREFIX, DPIScale(180), DPIScale(btnY2 + 2), DPIScale(300), DPIScale(18), hwnd, NULL, g_hInst, NULL);
+    g_hTxtScanInfo = CreateWindowEx(0, L"STATIC", L"", WS_VISIBLE | WS_CHILD | SS_LEFT | SS_PATHELLIPSIS | SS_NOPREFIX, DPIScale(150), DPIScale(btnY2 + 2), DPIScale(300), DPIScale(18), hwnd, NULL, g_hInst, NULL);
     g_hProgressBar = CreateWindowEx(0, PROGRESS_CLASS, NULL, WS_VISIBLE | WS_CHILD | PBS_SMOOTH, DPIScale(500), DPIScale(btnY2 + 2), DPIScale(180), DPIScale(16), hwnd, (HMENU)(INT_PTR)ID_PROGRESS_BAR, g_hInst, NULL);
 
-    g_hTxtTotalSaved = CreateWindowEx(0, L"STATIC", TR(S_TOTAL_SAVED_INIT), WS_VISIBLE | WS_CHILD | SS_RIGHT, DPIScale(390), DPIScale(btnY2 + 8), DPIScale(460), DPIScale(20), hwnd, NULL, g_hInst, NULL);
+    g_hTxtTotalSaved = CreateWindowEx(0, L"STATIC", TR(S_TOTAL_SAVED_INIT), WS_VISIBLE | WS_CHILD | SS_RIGHT, DPIScale(150), DPIScale(btnY2 + 20), DPIScale(460), DPIScale(18), hwnd, NULL, g_hInst, NULL);
     g_hBtnAbout = CreateWindowEx(0, L"BUTTON", TR(S_BTN_ABOUT), WS_VISIBLE | WS_CHILD | BS_OWNERDRAW, DPIScale(870), DPIScale(btnY2), DPIScale(100), DPIScale(35), hwnd, (HMENU)(INT_PTR)ID_BTN_ABOUT, g_hInst, NULL);
 
     SetDefaultFont(g_hGroupFilter);
@@ -2594,5 +3264,31 @@ void CreateControls(HWND hwnd) {
     SetDefaultFont(g_hBtnAbout);
     SetDefaultFont(g_hBtnDelDup); SetDefaultFont(g_hBtnSettings);
     SetDefaultFont(g_hChkSlink); // v1.3
+
+    HWND tabStops[] = {
+        g_hComboDisk, g_hEditAddress, g_hComboFilter, g_hEditInc, g_hEditExc,
+        g_hEditSizeMin, g_hEditSizeMax, g_hFileList, g_hHardlinkList,
+        g_hBtnSelAllL, g_hBtnInvSelL, g_hBtnSelAllR, g_hBtnInvSelR,
+        g_hBtnExportR, g_hBtnSettings, g_hBtnRefresh, g_hBtnAnalyze,
+        g_hBtnCreate, g_hBtnRestore, g_hBtnDelDup, g_hBtnSyncMap,
+        g_hBtnAbout, g_hChkSlink
+    };
+    for (int i = 0; i < (int)(sizeof(tabStops) / sizeof(tabStops[0])); i++) {
+        if (!tabStops[i]) continue;
+        LONG_PTR st = GetWindowLongPtr(tabStops[i], GWL_STYLE);
+        SetWindowLongPtr(tabStops[i], GWL_STYLE, st | WS_TABSTOP);
+    }
+
+    HWND hotButtons[] = {
+        g_hBtnSelAllL, g_hBtnInvSelL, g_hBtnSelAllR, g_hBtnInvSelR,
+        g_hBtnExportR, g_hBtnSettings, g_hBtnRefresh, g_hBtnAnalyze,
+        g_hBtnCreate, g_hBtnRestore, g_hBtnDelDup, g_hBtnSyncMap, g_hBtnAbout
+    };
+    for (int i = 0; i < (int)(sizeof(hotButtons) / sizeof(hotButtons[0])); i++) {
+        if (hotButtons[i]) SetWindowSubclass(hotButtons[i], ButtonSubclassProc, 1, 0);
+    }
+
+    RECT lrc; GetClientRect(hwnd, &lrc);
+    LayoutControls(lrc.right, lrc.bottom);
     ApplyTheme(); // v1.2 初始主题
 }
