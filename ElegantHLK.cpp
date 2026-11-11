@@ -23,6 +23,7 @@
 #include <uxtheme.h>  // v1.2 暗色主题（XP 起自带，无需新依赖） 
 #include <aclapi.h>     // v1.3: GetNamedSecurityInfo / SetEntriesInAcl
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdarg.h>
 #include <process.h>
 #include <string.h>
@@ -31,6 +32,7 @@
 #include <vector>
 #include <map>
 #include <string>
+#include <algorithm>
 #include <regex>     // 引入正则用于高级过滤
 
 // 解决基础版 XP SDK 隐藏 SHA256 宏的问题
@@ -66,6 +68,8 @@
 #pragma comment(lib, "uxtheme.lib")
 
 #pragma comment(linker, "/subsystem:windows")
+
+#define ELEGANT_HLK_VERSION L"1.8.1"
 
 #define ID_COMBO_DISK        1001
 #define ID_EDIT_ADDRESS      1002
@@ -245,7 +249,7 @@ S_BTN_SETTINGS, // 设置
 };
 
 static const wchar_t* const STR_TBL[S__COUNT][2] = {
-    { L"优雅硬链接 V1.8", L"ElegantHLK V1.8" },                                       // S_TITLE
+    { L"优雅硬链接 V1.8.1", L"ElegantHLK V1.8.1" },                                   // S_TITLE
     { L"磁盘:", L"Disk:" },                                                           // S_DISK
     { L"地址:", L"Path:" },                                                           // S_ADDR
     { L"类型:", L"Type:" },                                                           // S_TYPE
@@ -422,6 +426,7 @@ static ULONGLONG NowTick64();
 void FormatSize(LONGLONG bytes, wchar_t* buf, size_t maxLen);
 LONGLONG ParseSize(const wchar_t* str);
 void UpdateAdvancedFilters();
+BOOL CompileAdvancedFilters();
 bool IsAdvancedFiltered(const wchar_t* filename, LONGLONG fileSize);
 BOOL IsRiskyExt(const wchar_t* path);
 BOOL IsProtectedPath(const wchar_t* path);
@@ -455,6 +460,7 @@ static void AclFreeRestore(AclRestore* st);
 static BOOL AclGrantAccess(const wchar_t* path, BOOL isDir, AclRestore* st);
 static HANDLE OpenFileExAcl(const wchar_t* path, DWORD access, DWORD share, DWORD flags, AclRestore* st);
 static BOOL CreateSymbolicLinkSmart(const wchar_t* linkPath, const wchar_t* targetPath);
+static BOOL TryRunCli(int argc, wchar_t** argv, int* exitCode);
 
 int DPIScale(int value) { return MulDiv(value, g_DPI, 96); }
 
@@ -566,9 +572,28 @@ BOOL CalculateFileSHA256(const wchar_t* filename, std::wstring& outHash) {
     return bResult;
 }
 
-int main() { return wWinMain(GetModuleHandleW(NULL), NULL, GetCommandLineW(), SW_SHOWDEFAULT); }
+int main() {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv) {
+        int exitCode = 0;
+        BOOL handled = TryRunCli(argc, argv, &exitCode);
+        LocalFree(argv);
+        if (handled) return exitCode;
+    }
+    return wWinMain(GetModuleHandleW(NULL), NULL, GetCommandLineW(), SW_SHOWDEFAULT);
+}
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLine, int nCmdShow) {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv) {
+        int exitCode = 0;
+        BOOL cliHandled = TryRunCli(argc, argv, &exitCode);
+        LocalFree(argv);
+        if (cliHandled) return exitCode;
+    }
+
     g_hInst = hInstance;
     InitializeCriticalSection(&g_csParity);
     EnableDPIAwareness();
@@ -658,6 +683,27 @@ int CALLBACK CompareFuncEx(LPARAM lParam1, LPARAM lParam2, LPARAM lParamSort) {
     return asc ? res : -res;
 }
 
+BOOL CompileAdvancedFilters() {
+    g_bReIncValid = FALSE;
+    g_bReExcValid = FALSE;
+    BOOL allOk = TRUE;
+    try {
+        if (wcslen(g_ExcludeRegex) > 0) {
+            g_reExc.assign(g_ExcludeRegex, std::regex_constants::icase);
+            g_bReExcValid = TRUE;
+        }
+    }
+    catch (const std::regex_error&) { allOk = FALSE; }
+    try {
+        if (wcslen(g_IncludeRegex) > 0) {
+            g_reInc.assign(g_IncludeRegex, std::regex_constants::icase);
+            g_bReIncValid = TRUE;
+        }
+    }
+    catch (const std::regex_error&) { allOk = FALSE; }
+    return allOk;
+}
+
 void UpdateAdvancedFilters() {
     GetWindowText(g_hEditInc, g_IncludeRegex, _countof(g_IncludeRegex));
     GetWindowText(g_hEditExc, g_ExcludeRegex, _countof(g_ExcludeRegex));
@@ -669,22 +715,7 @@ void UpdateAdvancedFilters() {
     g_MinSize = _wtoll(szMin) * 1024 * 1024;
     g_MaxSize = _wtoll(szMax) * 1024 * 1024;
 
-    g_bReIncValid = FALSE;
-    g_bReExcValid = FALSE;
-    try {
-        if (wcslen(g_ExcludeRegex) > 0) {
-            g_reExc.assign(g_ExcludeRegex, std::regex_constants::icase);
-            g_bReExcValid = TRUE;
-        }
-    }
-    catch (const std::regex_error&) {}
-    try {
-        if (wcslen(g_IncludeRegex) > 0) {
-            g_reInc.assign(g_IncludeRegex, std::regex_constants::icase);
-            g_bReIncValid = TRUE;
-        }
-    }
-    catch (const std::regex_error&) {}
+    CompileAdvancedFilters();
 }
 
 bool IsAdvancedFiltered(const wchar_t* filename, LONGLONG fileSize) {
@@ -2458,6 +2489,806 @@ BOOL IsProtectedPath(const wchar_t* path) {
         }
     }
     return FALSE;
+}
+
+enum CliCommandId {
+    CLI_CMD_ANALYZE = 1,
+    CLI_CMD_CREATE,
+    CLI_CMD_SYNC,
+    CLI_CMD_VERSION,
+    CLI_CMD_HELP
+};
+
+struct CliOptions {
+    BOOL human;
+    BOOL apply;
+    BOOL allowRisky;
+    std::wstring outFile;
+    std::wstring root;
+    std::wstring filter;
+    std::wstring includeRegex;
+    std::wstring excludeRegex;
+    LONGLONG minSize;
+    LONGLONG maxSize;
+    CliOptions() : human(FALSE), apply(FALSE), allowRisky(FALSE), filter(L"*.*"), minSize(0), maxSize(0) {}
+};
+
+struct CliGroupResult {
+    std::wstring sha256;
+    LONGLONG size;
+    size_t uniquePhysicalFiles;
+    std::vector<std::wstring> files;
+    CliGroupResult() : size(0), uniquePhysicalFiles(0) {}
+};
+
+struct CliPhysicalKey {
+    DWORD volume;
+    ULONGLONG index;
+    bool operator<(const CliPhysicalKey& other) const {
+        if (volume != other.volume) return volume < other.volume;
+        return index < other.index;
+    }
+};
+
+struct CliSyncCounts {
+    size_t groups, relinked, copied, already, failed;
+    CliSyncCounts() : groups(0), relinked(0), copied(0), already(0), failed(0) {}
+};
+
+static HANDLE g_CliOut = INVALID_HANDLE_VALUE;
+static HANDLE g_CliErr = INVALID_HANDLE_VALUE;
+
+static BOOL CliHandleGood(HANDLE h) { return h != NULL && h != INVALID_HANDLE_VALUE; }
+
+static std::string CliUtf8(const std::wstring& text) {
+    if (text.empty()) return std::string();
+    int need = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), NULL, 0, NULL, NULL);
+    if (need <= 0) return std::string();
+    std::string out((size_t)need, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), &out[0], need, NULL, NULL);
+    return out;
+}
+
+static std::wstring CliJsonQuote(const std::wstring& text) {
+    std::wstring out = L"\"";
+    wchar_t esc[8];
+    for (size_t i = 0; i < text.size(); ++i) {
+        wchar_t c = text[i];
+        switch (c) {
+        case L'"': out += L"\\\""; break;
+        case L'\\': out += L"\\\\"; break;
+        case L'\b': out += L"\\b"; break;
+        case L'\f': out += L"\\f"; break;
+        case L'\n': out += L"\\n"; break;
+        case L'\r': out += L"\\r"; break;
+        case L'\t': out += L"\\t"; break;
+        default:
+            if (c < 0x20) {
+                swprintf(esc, _countof(esc), L"\\u%04x", (unsigned)c);
+                out += esc;
+            }
+            else out += c;
+        }
+    }
+    out += L"\"";
+    return out;
+}
+
+static std::wstring CliNumI64(LONGLONG value) {
+    wchar_t buf[32];
+    swprintf(buf, _countof(buf), L"%lld", value);
+    return buf;
+}
+
+static std::wstring CliNumU64(ULONGLONG value) {
+    wchar_t buf[32];
+    swprintf(buf, _countof(buf), L"%llu", value);
+    return buf;
+}
+
+static std::wstring CliNumSize(size_t value) { return CliNumU64((ULONGLONG)value); }
+
+static void CliInitStdHandles() {
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
+    BOOL haveOut = CliHandleGood(out);
+    BOOL haveErr = CliHandleGood(err);
+    AttachConsole(ATTACH_PARENT_PROCESS);
+    if (!haveOut) out = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!haveErr) err = GetStdHandle(STD_ERROR_HANDLE);
+    if (!CliHandleGood(out) || !CliHandleGood(err)) {
+        if (AllocConsole()) {
+            if (!CliHandleGood(out)) out = GetStdHandle(STD_OUTPUT_HANDLE);
+            if (!CliHandleGood(err)) err = GetStdHandle(STD_ERROR_HANDLE);
+        }
+    }
+    DWORD mode = 0;
+    if (CliHandleGood(out) && GetConsoleMode(out, &mode)) SetConsoleOutputCP(CP_UTF8);
+    g_CliOut = out;
+    g_CliErr = err;
+}
+
+static void CliWriteBytes(HANDLE h, const std::string& bytes) {
+    if (!CliHandleGood(h) || bytes.empty()) return;
+    const char* p = bytes.data();
+    size_t left = bytes.size();
+    while (left > 0) {
+        DWORD chunk = (DWORD)(left > 0x10000 ? 0x10000 : left);
+        DWORD written = 0;
+        if (!WriteFile(h, p, chunk, &written, NULL) || written == 0) break;
+        p += written;
+        left -= written;
+    }
+}
+
+static void CliWriteOutText(const std::wstring& text) { CliWriteBytes(g_CliOut, CliUtf8(text)); }
+static void CliWriteErrText(const std::wstring& text) { CliWriteBytes(g_CliErr, CliUtf8(text)); }
+
+static int CliFail(const std::wstring& message, int code) {
+    CliWriteErrText(L"{\"ok\":false,\"error\":" + CliJsonQuote(message) + L"}\n");
+    return code;
+}
+
+static BOOL CliWriteUtf8File(const std::wstring& path, const std::wstring& text) {
+    std::string bytes = CliUtf8(text);
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    BOOL ok = TRUE;
+    const char* p = bytes.data();
+    size_t left = bytes.size();
+    while (left > 0) {
+        DWORD chunk = (DWORD)(left > 0x10000 ? 0x10000 : left);
+        DWORD written = 0;
+        if (!WriteFile(h, p, chunk, &written, NULL) || written == 0) { ok = FALSE; break; }
+        p += written;
+        left -= written;
+    }
+    CloseHandle(h);
+    return ok;
+}
+
+static BOOL CliParseMb(const wchar_t* text, LONGLONG* out) {
+    wchar_t* end = NULL;
+    double value = wcstod(text, &end);
+    if (!end || end == text || *end != 0 || value < 0.0) return FALSE;
+    *out = (LONGLONG)(value * 1024.0 * 1024.0);
+    return TRUE;
+}
+
+static std::wstring CliFullPath(const std::wstring& path) {
+    wchar_t buf[2048];
+    DWORD n = GetFullPathNameW(path.c_str(), _countof(buf), buf, NULL);
+    if (n == 0 || n >= _countof(buf)) return path;
+    std::wstring out = buf;
+    while (out.size() > 3 && (out[out.size() - 1] == L'\\' || out[out.size() - 1] == L'/'))
+        out.erase(out.size() - 1);
+    if (out.size() == 2 && out[1] == L':') out += L'\\';
+    return out;
+}
+
+static BOOL CliPathIsDirectory(const std::wstring& path) {
+    DWORD attr = GetFileAttributesW(path.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static BOOL CliPrepareFilters(const CliOptions& opt, std::wstring* error) {
+    lstrcpynW(g_CurrentFilter, opt.filter.c_str(), _countof(g_CurrentFilter));
+    lstrcpynW(g_IncludeRegex, opt.includeRegex.c_str(), _countof(g_IncludeRegex));
+    lstrcpynW(g_ExcludeRegex, opt.excludeRegex.c_str(), _countof(g_ExcludeRegex));
+    g_MinSize = opt.minSize;
+    g_MaxSize = opt.maxSize;
+    g_bCancelAnalysis = FALSE;
+    g_nScanCounter = 0;
+    if (!CompileAdvancedFilters()) {
+        *error = L"invalid regular expression in --include-regex or --exclude-regex";
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL CliGetFileIdentity(const std::wstring& path, CliPhysicalKey* key) {
+    HANDLE h = CreateFileW(path.c_str(), 0,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    BY_HANDLE_FILE_INFORMATION info;
+    BOOL ok = GetFileInformationByHandle(h, &info);
+    CloseHandle(h);
+    if (!ok) return FALSE;
+    key->volume = info.dwVolumeSerialNumber;
+    key->index = ((ULONGLONG)info.nFileIndexHigh << 32) | info.nFileIndexLow;
+    return TRUE;
+}
+
+static void CliAnalyzeDirectory(const std::wstring& root, std::vector<CliGroupResult>& groups,
+                                size_t* filesScanned, LONGLONG* potentialSavings) {
+    groups.clear();
+    *filesScanned = 0;
+    *potentialSavings = 0;
+    g_bCancelAnalysis = FALSE;
+
+    std::vector<FileNode> allFiles;
+    CollectFilesRecursively(root, allFiles);
+    *filesScanned = allFiles.size();
+
+    std::map<LONGLONG, std::vector<size_t>> bySize;
+    for (size_t i = 0; i < allFiles.size(); ++i) {
+        LONGLONG size = allFiles[i].size.QuadPart;
+        if (size > 0) bySize[size].push_back(i);
+    }
+
+    for (std::map<LONGLONG, std::vector<size_t>>::iterator sit = bySize.begin(); sit != bySize.end(); ++sit) {
+        if (sit->second.size() < 2) continue;
+        std::map<std::wstring, std::vector<size_t>> byHash;
+        for (size_t i = 0; i < sit->second.size(); ++i) {
+            std::wstring hash;
+            if (CalculateFileSHA256(allFiles[sit->second[i]].fullPath.c_str(), hash))
+                byHash[hash].push_back(sit->second[i]);
+        }
+        for (std::map<std::wstring, std::vector<size_t>>::iterator hit = byHash.begin(); hit != byHash.end(); ++hit) {
+            if (hit->second.size() < 2) continue;
+            CliGroupResult group;
+            group.sha256 = hit->first;
+            group.size = sit->first;
+            for (size_t i = 0; i < hit->second.size(); ++i)
+                group.files.push_back(allFiles[hit->second[i]].fullPath);
+            std::sort(group.files.begin(), group.files.end());
+
+            std::map<CliPhysicalKey, size_t> physical;
+            size_t isolated = 0;
+            for (size_t i = 0; i < group.files.size(); ++i) {
+                CliPhysicalKey key = { 0, 0 };
+                if (CliGetFileIdentity(group.files[i], &key)) physical[key]++;
+                else isolated++;
+            }
+            group.uniquePhysicalFiles = physical.size() + isolated;
+            if (group.uniquePhysicalFiles > 1)
+                *potentialSavings += (LONGLONG)(group.uniquePhysicalFiles - 1) * group.size;
+            groups.push_back(group);
+        }
+    }
+
+    std::sort(groups.begin(), groups.end(), [](const CliGroupResult& a, const CliGroupResult& b) {
+        return a.sha256 < b.sha256;
+    });
+}
+
+static std::wstring CliAnalyzeJson(const std::wstring& root, size_t filesScanned,
+                                   const std::vector<CliGroupResult>& groups,
+                                   LONGLONG potentialSavings, ULONGLONG elapsedMs) {
+    wchar_t sizeText[64];
+    FormatSize(potentialSavings, sizeText, _countof(sizeText));
+    size_t duplicateFileCount = 0;
+    for (size_t i = 0; i < groups.size(); ++i) duplicateFileCount += groups[i].files.size();
+
+    std::wstring j = L"{\"ok\":true,\"version\":" + CliJsonQuote(ELEGANT_HLK_VERSION) +
+        L",\"command\":\"analyze\",\"root\":" + CliJsonQuote(root) +
+        L",\"filesScanned\":" + CliNumSize(filesScanned) +
+        L",\"groupCount\":" + CliNumSize(groups.size()) +
+        L",\"duplicateFileCount\":" + CliNumSize(duplicateFileCount) +
+        L",\"potentialSavings\":" + CliNumI64(potentialSavings) +
+        L",\"potentialSavingsText\":" + CliJsonQuote(sizeText) +
+        L",\"elapsedMs\":" + CliNumU64(elapsedMs) +
+        L",\"groups\":[";
+    for (size_t i = 0; i < groups.size(); ++i) {
+        if (i) j += L",";
+        const CliGroupResult& group = groups[i];
+        FormatSize(group.size, sizeText, _countof(sizeText));
+        j += L"{\"sha256\":" + CliJsonQuote(group.sha256) +
+             L",\"size\":" + CliNumI64(group.size) +
+             L",\"sizeText\":" + CliJsonQuote(sizeText) +
+             L",\"uniquePhysicalFiles\":" + CliNumSize(group.uniquePhysicalFiles) +
+             L",\"files\":[";
+        for (size_t k = 0; k < group.files.size(); ++k) {
+            if (k) j += L",";
+            j += CliJsonQuote(group.files[k]);
+        }
+        j += L"]}";
+    }
+    j += L"]}";
+    return j;
+}
+
+static std::wstring CliAnalyzeHuman(const std::wstring& root, size_t filesScanned,
+                                    const std::vector<CliGroupResult>& groups,
+                                    LONGLONG potentialSavings, ULONGLONG elapsedMs) {
+    wchar_t savingsText[64];
+    FormatSize(potentialSavings, savingsText, _countof(savingsText));
+    size_t duplicateFileCount = 0;
+    for (size_t i = 0; i < groups.size(); ++i) duplicateFileCount += groups[i].files.size();
+
+    std::wstring out = L"ElegantHLK " ELEGANT_HLK_VERSION L" analyze\n";
+    out += L"Root: " + root + L"\n";
+    out += L"Files scanned: " + CliNumSize(filesScanned) + L"\n";
+    out += L"Duplicate groups: " + CliNumSize(groups.size()) + L"\n";
+    out += L"Duplicate files: " + CliNumSize(duplicateFileCount) + L"\n";
+    out += L"Potential savings: " + std::wstring(savingsText) + L"\n";
+    out += L"Elapsed: " + CliNumU64(elapsedMs) + L" ms\n";
+
+    for (size_t i = 0; i < groups.size(); ++i) {
+        const CliGroupResult& group = groups[i];
+        wchar_t sizeText[64];
+        FormatSize(group.size, sizeText, _countof(sizeText));
+        out += L"\n[" + CliNumSize(i + 1) + L"] " + group.sha256 + L"\n";
+        out += L"  Size: " + std::wstring(sizeText) +
+               L"  Unique physical files: " + CliNumSize(group.uniquePhysicalFiles) + L"\n";
+        for (size_t k = 0; k < group.files.size(); ++k)
+            out += L"  " + group.files[k] + L"\n";
+    }
+    return out;
+}
+
+static void CliCreateFromGroups(const std::vector<CliGroupResult>& groups, BOOL apply, BOOL allowRisky,
+                                size_t* linked, size_t* failed, size_t* skippedProtected,
+                                size_t* skippedRisky, LONGLONG* potentialSavings) {
+    *linked = 0;
+    *failed = 0;
+    *skippedProtected = 0;
+    *skippedRisky = 0;
+    *potentialSavings = 0;
+
+    for (size_t gi = 0; gi < groups.size(); ++gi) {
+        const CliGroupResult& group = groups[gi];
+        if (group.files.size() < 2) continue;
+        const std::wstring& master = group.files[0];
+
+        if (IsProtectedPath(master.c_str())) {
+            *skippedProtected += group.files.size() - 1;
+            continue;
+        }
+        if (apply) {
+            std::wstring masterHash;
+            if (!CalculateFileSHA256(master.c_str(), masterHash) || masterHash != group.sha256) {
+                *failed += group.files.size() - 1;
+                continue;
+            }
+        }
+
+        for (size_t i = 1; i < group.files.size(); ++i) {
+            const std::wstring& target = group.files[i];
+            if (IsProtectedPath(target.c_str())) { (*skippedProtected)++; continue; }
+            if (!allowRisky && IsRiskyExt(target.c_str())) { (*skippedRisky)++; continue; }
+            if (SameFileIdentity(master.c_str(), target.c_str())) continue;
+            if (!SameVolume(master.c_str(), target.c_str())) { (*failed)++; continue; }
+
+            if (!apply) {
+                (*linked)++;
+                *potentialSavings += group.size;
+                continue;
+            }
+
+            std::wstring targetHash;
+            if (!CalculateFileSHA256(target.c_str(), targetHash) || targetHash != group.sha256) {
+                (*failed)++;
+                continue;
+            }
+
+            std::wstring backup = MakeBackupPath(target);
+            if (backup.empty()) { (*failed)++; continue; }
+
+            AclRestore stF, stD;
+            memset(&stF, 0, sizeof(stF));
+            memset(&stD, 0, sizeof(stD));
+            BOOL moved = MoveFileW(target.c_str(), backup.c_str());
+            if (!moved) {
+                wchar_t dir[2048];
+                lstrcpynW(dir, target.c_str(), _countof(dir));
+                wchar_t* slash = wcsrchr(dir, L'\\');
+                if (slash) {
+                    if (AclGrantAccess(target.c_str(), FALSE, &stF))
+                        moved = MoveFileW(target.c_str(), backup.c_str());
+                    if (!moved) {
+                        if (slash == dir + 2) slash[1] = 0;
+                        else *slash = 0;
+                        if (AclGrantAccess(dir, TRUE, &stD))
+                            moved = MoveFileW(target.c_str(), backup.c_str());
+                    }
+                }
+            }
+            if (!moved) {
+                (*failed)++;
+                AclRestoreAccess(&stF);
+                AclRestoreAccess(&stD);
+                continue;
+            }
+
+            BOOL created = CreateHardLinkW(target.c_str(), master.c_str(), NULL);
+            if (created && DeleteFileW(backup.c_str())) {
+                (*linked)++;
+                *potentialSavings += group.size;
+                AclFreeRestore(&stF);
+                AclRestoreAccess(&stD);
+            }
+            else {
+                if (created) DeleteFileW(target.c_str());
+                MoveFileExW(backup.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING);
+                (*failed)++;
+                AclRestoreAccess(&stF);
+                AclRestoreAccess(&stD);
+            }
+        }
+    }
+}
+
+static std::wstring CliCreateJson(BOOL dryRun, size_t groups, size_t linked, size_t failed,
+                                  size_t skippedProtected, size_t skippedRisky, LONGLONG potentialSavings) {
+    std::wstring j = L"{\"ok\":true,\"command\":\"create\",\"dryRun\":";
+    j += dryRun ? L"true" : L"false";
+    j += L",\"groups\":" + CliNumSize(groups);
+    j += dryRun ? L",\"wouldLink\":" : L",\"linked\":";
+    j += CliNumSize(linked);
+    j += L",\"failed\":" + CliNumSize(failed) +
+         L",\"skippedProtected\":" + CliNumSize(skippedProtected) +
+         L",\"skippedRisky\":" + CliNumSize(skippedRisky) +
+         L",\"potentialSavings\":" + CliNumI64(potentialSavings) + L"}";
+    return j;
+}
+
+static std::wstring CliCreateHuman(BOOL dryRun, size_t groups, size_t linked, size_t failed,
+                                   size_t skippedProtected, size_t skippedRisky, LONGLONG potentialSavings) {
+    wchar_t savingsText[64];
+    FormatSize(potentialSavings, savingsText, _countof(savingsText));
+    std::wstring out = L"ElegantHLK " ELEGANT_HLK_VERSION L" create";
+    out += dryRun ? L" (dry-run)\n" : L"\n";
+    out += L"Groups: " + CliNumSize(groups) + L"\n";
+    out += dryRun ? L"Would link: " : L"Linked: ";
+    out += CliNumSize(linked) + L"\n";
+    out += L"Failed: " + CliNumSize(failed) + L"\n";
+    out += L"Skipped protected: " + CliNumSize(skippedProtected) + L"\n";
+    out += L"Skipped risky: " + CliNumSize(skippedRisky) + L"\n";
+    out += L"Potential savings: " + std::wstring(savingsText) + L"\n";
+    if (dryRun) out += L"Dry run: no files were modified. Use --apply to execute.\n";
+    return out;
+}
+
+static BOOL CliLoadMap(const std::wstring& path, std::vector<std::vector<std::wstring>>* groups) {
+    std::string raw;
+    if (!ReadWholeFileW(path.c_str(), raw)) return FALSE;
+
+    std::wstring text;
+    if (raw.size() >= 2 && (unsigned char)raw[0] == 0xFF && (unsigned char)raw[1] == 0xFE) {
+        size_t chars = (raw.size() - 2) / sizeof(wchar_t);
+        text.resize(chars);
+        if (chars) memcpy(&text[0], raw.data() + 2, chars * sizeof(wchar_t));
+    }
+    else {
+        size_t start = 0;
+        if (raw.size() >= 3 && (unsigned char)raw[0] == 0xEF &&
+            (unsigned char)raw[1] == 0xBB && (unsigned char)raw[2] == 0xBF) start = 3;
+        int need = MultiByteToWideChar(CP_UTF8, 0, raw.data() + start,
+                                       (int)(raw.size() - start), NULL, 0);
+        if (need > 0) {
+            text.resize((size_t)need);
+            MultiByteToWideChar(CP_UTF8, 0, raw.data() + start,
+                                (int)(raw.size() - start), &text[0], need);
+        }
+    }
+
+    groups->clear();
+    std::vector<std::wstring> current;
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        size_t end = text.find(L'\n', pos);
+        std::wstring line = text.substr(pos, end == std::wstring::npos ? std::wstring::npos : end - pos);
+        if (!line.empty() && line.back() == L'\r') line.pop_back();
+        pos = (end == std::wstring::npos) ? text.size() + 1 : end + 1;
+        if (line.empty()) {
+            if (current.size() >= 2) groups->push_back(current);
+            current.clear();
+            continue;
+        }
+        if (line[0] == L'#') continue;
+        current.push_back(line);
+    }
+    if (current.size() >= 2) groups->push_back(current);
+    return TRUE;
+}
+
+static void CliSyncGroups(const std::vector<std::vector<std::wstring>>& groups, BOOL apply,
+                          CliSyncCounts* counts) {
+    for (size_t g = 0; g < groups.size(); ++g) {
+        std::vector<std::wstring> present;
+        for (size_t i = 0; i < groups[g].size(); ++i) {
+            DWORD a = GetFileAttributesW(groups[g][i].c_str());
+            if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY))
+                present.push_back(groups[g][i]);
+        }
+        if (present.size() < 2) continue;
+        counts->groups++;
+
+        std::wstring master = present[0];
+        FILETIME newest = { 0, 0 };
+        for (size_t i = 0; i < present.size(); ++i) {
+            WIN32_FILE_ATTRIBUTE_DATA fad = { 0 };
+            if (!GetFileAttributesExW(present[i].c_str(), GetFileExInfoStandard, &fad)) continue;
+            if (CompareFileTime(&fad.ftLastWriteTime, &newest) > 0) {
+                newest = fad.ftLastWriteTime;
+                master = present[i];
+            }
+        }
+
+        for (size_t i = 0; i < present.size(); ++i) {
+            const std::wstring& target = present[i];
+            if (target == master) continue;
+            if (SameFileIdentity(master.c_str(), target.c_str())) { counts->already++; continue; }
+            if (IsProtectedPath(target.c_str()) || IsProtectedPath(master.c_str())) { counts->failed++; continue; }
+
+            BOOL sameVolume = SameVolume(master.c_str(), target.c_str());
+            if (!apply) {
+                if (sameVolume) counts->relinked++;
+                else counts->copied++;
+                continue;
+            }
+
+            std::wstring backup = MakeBackupPath(target);
+            if (backup.empty()) { counts->failed++; continue; }
+            if (!MoveFileExW(target.c_str(), backup.c_str(), 0)) { counts->failed++; continue; }
+
+            BOOL linked = sameVolume && CreateHardLinkW(target.c_str(), master.c_str(), NULL);
+            BOOL ok = linked || CopyFileW(master.c_str(), target.c_str(), FALSE);
+            if (!ok) {
+                MoveFileExW(backup.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING);
+                counts->failed++;
+                continue;
+            }
+            DeleteFileW(backup.c_str());
+            if (linked) counts->relinked++;
+            else counts->copied++;
+        }
+    }
+}
+
+static std::wstring CliSyncJson(BOOL dryRun, const CliSyncCounts& counts) {
+    std::wstring j = L"{\"ok\":true,\"command\":\"sync\",\"dryRun\":";
+    j += dryRun ? L"true" : L"false";
+    j += L",\"groups\":" + CliNumSize(counts.groups) +
+         L",\"relinked\":" + CliNumSize(counts.relinked) +
+         L",\"copied\":" + CliNumSize(counts.copied) +
+         L",\"already\":" + CliNumSize(counts.already) +
+         L",\"failed\":" + CliNumSize(counts.failed) + L"}";
+    return j;
+}
+
+static std::wstring CliSyncHuman(BOOL dryRun, const CliSyncCounts& counts) {
+    std::wstring out = L"ElegantHLK " ELEGANT_HLK_VERSION L" sync";
+    out += dryRun ? L" (dry-run)\n" : L"\n";
+    out += L"Groups: " + CliNumSize(counts.groups) + L"\n";
+    out += L"Relinked: " + CliNumSize(counts.relinked) + L"\n";
+    out += L"Copied: " + CliNumSize(counts.copied) + L"\n";
+    out += L"Already identical: " + CliNumSize(counts.already) + L"\n";
+    out += L"Failed: " + CliNumSize(counts.failed) + L"\n";
+    if (dryRun) out += L"Dry run: no files were modified. Use --apply to execute.\n";
+    return out;
+}
+
+static BOOL CliParseOptions(int argc, wchar_t** argv, int start, int command,
+                            CliOptions* opt, std::wstring* error) {
+    BOOL fileCommand = (command == CLI_CMD_ANALYZE || command == CLI_CMD_CREATE);
+    for (int i = start; i < argc; ++i) {
+        std::wstring arg = argv[i];
+        if (_wcsicmp(arg.c_str(), L"--json") == 0) continue;
+        if (_wcsicmp(arg.c_str(), L"--human") == 0) { opt->human = TRUE; continue; }
+        if (_wcsicmp(arg.c_str(), L"--out") == 0) {
+            if (i + 1 >= argc) { *error = L"--out requires a file path"; return FALSE; }
+            opt->outFile = argv[++i];
+            continue;
+        }
+        if (fileCommand && _wcsicmp(arg.c_str(), L"--filter") == 0) {
+            if (i + 1 >= argc) { *error = L"--filter requires a pattern"; return FALSE; }
+            opt->filter = argv[++i];
+            continue;
+        }
+        if (fileCommand && _wcsicmp(arg.c_str(), L"--include-regex") == 0) {
+            if (i + 1 >= argc) { *error = L"--include-regex requires a pattern"; return FALSE; }
+            opt->includeRegex = argv[++i];
+            continue;
+        }
+        if (fileCommand && _wcsicmp(arg.c_str(), L"--exclude-regex") == 0) {
+            if (i + 1 >= argc) { *error = L"--exclude-regex requires a pattern"; return FALSE; }
+            opt->excludeRegex = argv[++i];
+            continue;
+        }
+        if (fileCommand && _wcsicmp(arg.c_str(), L"--min-size") == 0) {
+            if (i + 1 >= argc) { *error = L"--min-size requires a number in MB"; return FALSE; }
+            if (!CliParseMb(argv[++i], &opt->minSize)) { *error = L"--min-size expects a number in MB"; return FALSE; }
+            continue;
+        }
+        if (fileCommand && _wcsicmp(arg.c_str(), L"--max-size") == 0) {
+            if (i + 1 >= argc) { *error = L"--max-size requires a number in MB"; return FALSE; }
+            if (!CliParseMb(argv[++i], &opt->maxSize)) { *error = L"--max-size expects a number in MB"; return FALSE; }
+            continue;
+        }
+        if (command == CLI_CMD_CREATE && _wcsicmp(arg.c_str(), L"--allow-risky") == 0) {
+            opt->allowRisky = TRUE;
+            continue;
+        }
+        if ((command == CLI_CMD_CREATE || command == CLI_CMD_SYNC) &&
+            _wcsicmp(arg.c_str(), L"--apply") == 0) {
+            opt->apply = TRUE;
+            continue;
+        }
+        if (!arg.empty() && arg[0] == L'-') { *error = L"unknown option: " + arg; return FALSE; }
+        if (!opt->root.empty()) { *error = L"unexpected argument: " + arg; return FALSE; }
+        opt->root = arg;
+    }
+    return TRUE;
+}
+
+static int CliRunAnalyze(const CliOptions& opt) {
+    std::wstring root = CliFullPath(opt.root);
+    if (!CliPathIsDirectory(root)) return CliFail(L"directory not found: " + root, 1);
+    std::wstring filterError;
+    if (!CliPrepareFilters(opt, &filterError)) return CliFail(filterError, 2);
+
+    ULONGLONG started = NowTick64();
+    std::vector<CliGroupResult> groups;
+    size_t filesScanned = 0;
+    LONGLONG potentialSavings = 0;
+    CliAnalyzeDirectory(root, groups, &filesScanned, &potentialSavings);
+    ULONGLONG elapsedMs = NowTick64() - started;
+
+    std::wstring json = CliAnalyzeJson(root, filesScanned, groups, potentialSavings, elapsedMs);
+    if (!opt.outFile.empty() && !CliWriteUtf8File(opt.outFile, json + L"\n"))
+        return CliFail(L"cannot write --out file: " + opt.outFile, 1);
+    if (opt.human) CliWriteOutText(CliAnalyzeHuman(root, filesScanned, groups, potentialSavings, elapsedMs));
+    else CliWriteOutText(json + L"\n");
+    return 0;
+}
+
+static int CliRunCreate(const CliOptions& opt) {
+    std::wstring root = CliFullPath(opt.root);
+    if (!CliPathIsDirectory(root)) return CliFail(L"directory not found: " + root, 1);
+    std::wstring filterError;
+    if (!CliPrepareFilters(opt, &filterError)) return CliFail(filterError, 2);
+
+    std::vector<CliGroupResult> groups;
+    size_t filesScanned = 0;
+    LONGLONG analyzedSavings = 0;
+    CliAnalyzeDirectory(root, groups, &filesScanned, &analyzedSavings);
+
+    size_t linked = 0, failed = 0, skippedProtected = 0, skippedRisky = 0;
+    LONGLONG potentialSavings = 0;
+    CliCreateFromGroups(groups, opt.apply, opt.allowRisky,
+                        &linked, &failed, &skippedProtected, &skippedRisky, &potentialSavings);
+
+    BOOL dryRun = !opt.apply;
+    std::wstring json = CliCreateJson(dryRun, groups.size(), linked, failed,
+                                      skippedProtected, skippedRisky, potentialSavings);
+    if (!opt.outFile.empty() && !CliWriteUtf8File(opt.outFile, json + L"\n"))
+        return CliFail(L"cannot write --out file: " + opt.outFile, 1);
+    if (opt.human) CliWriteOutText(CliCreateHuman(dryRun, groups.size(), linked, failed,
+                                                  skippedProtected, skippedRisky, potentialSavings));
+    else CliWriteOutText(json + L"\n");
+    return 0;
+}
+
+static int CliRunSync(const CliOptions& opt) {
+    std::wstring mapPath = CliFullPath(opt.root);
+    DWORD attr = GetFileAttributesW(mapPath.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY))
+        return CliFail(L"map file not found: " + mapPath, 1);
+
+    std::vector<std::vector<std::wstring>> groups;
+    if (!CliLoadMap(mapPath, &groups)) return CliFail(L"cannot read map file: " + mapPath, 1);
+    if (groups.empty()) return CliFail(L"map is empty or malformed: " + mapPath, 1);
+
+    CliSyncCounts counts;
+    CliSyncGroups(groups, opt.apply, &counts);
+
+    BOOL dryRun = !opt.apply;
+    std::wstring json = CliSyncJson(dryRun, counts);
+    if (!opt.outFile.empty() && !CliWriteUtf8File(opt.outFile, json + L"\n"))
+        return CliFail(L"cannot write --out file: " + opt.outFile, 1);
+    if (opt.human) CliWriteOutText(CliSyncHuman(dryRun, counts));
+    else CliWriteOutText(json + L"\n");
+    return 0;
+}
+
+static void CliPrintHelp() {
+    std::wstring text;
+    text += L"ElegantHLK " ELEGANT_HLK_VERSION L" - duplicate file analyzer and hardlink manager\n\n";
+    text += L"Usage:\n";
+    text += L"  ElegantHLK.exe --cli analyze <dir> [options]\n";
+    text += L"  ElegantHLK.exe --cli create <dir> [options]\n";
+    text += L"  ElegantHLK.exe --cli sync <map.hlkm> [options]\n";
+    text += L"  ElegantHLK.exe --cli version\n";
+    text += L"  ElegantHLK.exe --help | --version\n\n";
+    text += L"The --cli prefix may be omitted when the first argument is a command.\n\n";
+    text += L"Options:\n";
+    text += L"  --human               Human-readable text output (default: JSON)\n";
+    text += L"  --out <file>          Also write the JSON result to <file> (UTF-8, no BOM)\n";
+    text += L"  --filter <patterns>   Semicolon-separated wildcard filter (default *.*)\n";
+    text += L"  --include-regex <re>  Keep only file names matching <re>\n";
+    text += L"  --exclude-regex <re>  Skip file names matching <re>\n";
+    text += L"  --min-size <MB>       Minimum file size in MB\n";
+    text += L"  --max-size <MB>       Maximum file size in MB\n";
+    text += L"  --allow-risky         create: also process risky office/backup extensions\n";
+    text += L"  --apply               create/sync: actually modify files (default: dry-run)\n\n";
+    text += L"Exit codes: 0 success, 1 execution failure, 2 usage error.\n";
+    CliWriteOutText(text);
+}
+
+static void CliPrintVersion() {
+    CliWriteOutText(L"ElegantHLK " ELEGANT_HLK_VERSION L"\n");
+}
+
+static BOOL TryRunCli(int argc, wchar_t** argv, int* exitCode) {
+    if (!argv || argc < 2) return FALSE;
+
+    int cmdIndex = 1;
+    BOOL explicitCli = FALSE;
+    if (_wcsicmp(argv[1], L"--cli") == 0) {
+        explicitCli = TRUE;
+        cmdIndex = 2;
+    }
+
+    const wchar_t* cmd = (cmdIndex < argc) ? argv[cmdIndex] : NULL;
+    int command = 0;
+    if (cmd) {
+        if (_wcsicmp(cmd, L"analyze") == 0) command = CLI_CMD_ANALYZE;
+        else if (_wcsicmp(cmd, L"create") == 0) command = CLI_CMD_CREATE;
+        else if (_wcsicmp(cmd, L"sync") == 0) command = CLI_CMD_SYNC;
+        else if (_wcsicmp(cmd, L"version") == 0 || _wcsicmp(cmd, L"--version") == 0 ||
+                 _wcsicmp(cmd, L"-V") == 0) command = CLI_CMD_VERSION;
+        else if (_wcsicmp(cmd, L"help") == 0 || _wcsicmp(cmd, L"--help") == 0 ||
+                 _wcsicmp(cmd, L"-h") == 0) command = CLI_CMD_HELP;
+    }
+
+    if (!explicitCli && command == 0) return FALSE;
+
+    CliInitStdHandles();
+
+    if (!cmd) {
+        *exitCode = CliFail(L"missing command (try --cli help)", 2);
+        return TRUE;
+    }
+    if (command == 0) {
+        *exitCode = CliFail(L"unknown command: " + std::wstring(cmd), 2);
+        return TRUE;
+    }
+    if (command == CLI_CMD_HELP) {
+        CliPrintHelp();
+        *exitCode = 0;
+        return TRUE;
+    }
+    if (command == CLI_CMD_VERSION) {
+        for (int i = cmdIndex + 1; i < argc; ++i) {
+            if (_wcsicmp(argv[i], L"--human") != 0) {
+                *exitCode = CliFail(L"unexpected argument: " + std::wstring(argv[i]), 2);
+                return TRUE;
+            }
+        }
+        CliPrintVersion();
+        *exitCode = 0;
+        return TRUE;
+    }
+
+    for (int i = cmdIndex + 1; i < argc; ++i) {
+        if (_wcsicmp(argv[i], L"--help") == 0 || _wcsicmp(argv[i], L"-h") == 0) {
+            CliPrintHelp();
+            *exitCode = 0;
+            return TRUE;
+        }
+    }
+
+    CliOptions opt;
+    std::wstring parseError;
+    if (!CliParseOptions(argc, argv, cmdIndex + 1, command, &opt, &parseError)) {
+        *exitCode = CliFail(parseError, 2);
+        return TRUE;
+    }
+
+    if (opt.root.empty()) {
+        if (command == CLI_CMD_SYNC) *exitCode = CliFail(L"missing <map.hlkm>", 2);
+        else *exitCode = CliFail(L"missing <dir>", 2);
+        return TRUE;
+    }
+
+    if (command == CLI_CMD_ANALYZE) *exitCode = CliRunAnalyze(opt);
+    else if (command == CLI_CMD_CREATE) *exitCode = CliRunCreate(opt);
+    else *exitCode = CliRunSync(opt);
+    return TRUE;
 }
 
 BOOL BreakHardlink(const wchar_t* filepath) {

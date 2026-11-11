@@ -4,6 +4,16 @@
 
 ---
 
+v1.8.1 更新（2026年11月11日）
+
+1. 【命令行 / Agent 支持】新增 `--cli` 无 GUI 模式，提供 `analyze`、`create`、`sync` 三个子命令（另有 `--cli version`）；同一个 exe 即可运行，不弹窗、不依赖桌面，适合脚本、CI 与 AI/Agent 调用。`--version` / `-V`、`--help` / `-h` 直接返回版本与用法。
+2. 【参数与输出】`analyze <dir>` 支持 `--filter`、`--include-regex`、`--exclude-regex`、`--min-size`、`--max-size`、`--json` / `--human`、`--out`；默认输出 JSON，错误写入 stderr。JSON 顶层包含 `ok`/`version`/`command`/`root`/`filesScanned`/`groupCount`/`duplicateFileCount`/`potentialSavings`/`potentialSavingsText`/`elapsedMs`，`groups[]` 包含 `sha256`/`size`/`sizeText`/`uniquePhysicalFiles`/`files`。
+3. 【默认 dry-run】`create <dir>` 与 `sync <map.hlkm>` 默认只预演、不修改磁盘，加 `--apply` 才真正执行；`create` 建链前重新校验 SHA-256，`.hlbak` 唯一避让，`IsProtectedPath` 命中的路径自动跳过，高风险扩展名默认跳过，`--allow-risky` 才允许。
+4. 【退出码】成功 `0`、执行失败 `1`、用法错误 `2`；全程无 GUI / MessageBox，便于自动化判断。
+5. 【版本与文档】版本号升至 1.8.1，manifest 同步为 1.8.1.0；更新日志统一归档到 `CHANGELOG.md`，README 只保留当前版本摘要。
+
+---
+
 v1.8 更新（2026年11月11日）
 
 1. 【窗口布局修复】修复调整窗口大小时「同步映射表」按钮钉死、底部按钮重叠、分组框/大小筛选在小窗口重叠的问题；布局集中到 `LayoutControls()` 并用 `DeferWindowPos` 批量移动；默认窗口改为 850×550。
